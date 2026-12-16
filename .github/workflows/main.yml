@@ -1,34 +1,4 @@
 name: Build OnePlus-Sm8150-Kernel-OOS11
-# ============================================================================
-# 改造说明（只集成两项功能，其余保持原样）:
-#  1) Re-Kernel 网络: CONFIG_REKERNEL_NETWORK=y 打开 rekernel.c 里的 netfilter
-#     LOCAL_IN 钩子（IPv4/IPv6 包事件上报），配套 CONFIG_NETFILTER=y。
-#  2) CONFIG_ZRAM_TRACK_ENTRY_ACTIME: 该符号 6.8 才引入，4.14 内核里没有。
-#     Backport 步骤注入 Kconfig 符号，并把 ac_time 相关的 #ifdef 从
-#     CONFIG_ZRAM_MEMORY_TRACKING 改成新符号，再强制开启。若内核 zram 连
-#     ac_time 基础设施都没有，脚本会明确报错并列出需 backport 的 commit。
-#  已移除（按你的要求不再移植）: zstd dev 全量替换、cgroup v2 freezer。
-#  兼容修复: Re-Kernel 的 rekernel.h 引用了 JOBCTL_TRAP_FREEZE（cgroup v2 freezer
-#  的 bit 23），4.14 内核无此宏，signal.c 会报 "use of undeclared identifier"。
-#  本 workflow 单独补该宏定义（bit 23 在本内核空闲），让 Re-Kernel 编译通过。
-#  不实现 v2 freezer 的 trap 逻辑: Re-Kernel 的冻结检测退化为走 cgroup_freezing()
-#  （v1 freezer），不影响网络上报/ binder 等主功能。
-#  兼容修复 2（4.14 binder 对齐 patches.sh）:
-#   a) patches.sh 注入 binder.c 的代码用到 TF_UPDATE_TXN（上游 5.17 commit
-#      9864bb4 才引入），4.14 的 include/uapi/linux/android/binder.h 的
-#      enum transaction_flags 没有它 -> 补 TF_UPDATE_TXN = 0x40。
-#   b) rekernel.h 的 enum report_type 里 SIGNAL 与 oneplus/op_freezer.h 的
-#      enum message_type 的 SIGNAL 撞名，binder.c 同时 include 两个头文件 ->
-#      "redefinition of enumerator"。把 rekernel 侧枚举子改名 RK_SIGNAL
-#      （rekernel.h / rekernel.c / signal.c 三处同步，数值不变，行为不变）。
-#   c) patches.sh 第一步会 cp -rp 原始 rekernel/* 覆盖 drivers/rekernel，
-#      抹掉第 6 步注入的 #include <linux/sched/jobctl.h>，导致 rekernel.c
-#      编译时看不到 JOBCTL_TRAP_FREEZE 宏。本步骤（在 patches.sh 之后跑）
-#      幂等补回该 include。
-#   d) 链接期 duplicate symbol: cfg —— rekernel.c 的全局 `struct
-#      netlink_kernel_cfg cfg` 与内核 vl53L1 驱动的全局 cfg 同名，ld.lld
-#      链接 vmlinux 报重复定义。改为 static + 专属名 rekernel_cfg。
-# ============================================================================
 on:
   workflow_dispatch:
   push:
@@ -72,117 +42,11 @@ jobs:
         sudo apt install binutils make python3 libssl-dev build-essential bc bison flex unzip ca-certificates xz-utils cpio device-tree-compiler git git-lfs zip -y
         git clone https://github.com/snowwolf725/AnyKernel3 -b oneplus7 --depth=1
         rm -rf AnyKernel3/.git
-
-    # ===== 改动 1：backport CONFIG_ZRAM_TRACK_ENTRY_ACTIME 到 4.14 =====
-    - name: Backport CONFIG_ZRAM_TRACK_ENTRY_ACTIME (6.8 -> 4.14)
+    - name: Integrate NoMount & Configure Kernel
       run: |
-        python3 - <<'PY'
-        import os, re
-        kc = "drivers/block/zram/Kconfig"
-        dv = "drivers/block/zram/zram_drv.c"
-        hdrs = [p for p in ("drivers/block/zram/zram.h", "drivers/block/zram/zram_drv.h")
-                if os.path.exists(p)]
-        if not os.path.exists(kc):
-            raise SystemExit("FATAL: 找不到 drivers/block/zram/Kconfig")
-        kcs = open(kc).read()
-        dvs = open(dv).read() if os.path.exists(dv) else ""
-        hs = {p: open(p).read() for p in hdrs}
-
-        # 前提：内核 zram 必须已有 ac_time 基础设施（4.18 起 MEMORY_TRACKING 提供）
-        if not any("ac_time" in v for v in hs.values()) and "ac_time" not in dvs:
-            raise SystemExit(
-                "FATAL: 内核 zram 无 ac_time 基础设施，需要手动 backport 上游 commit 链:\n"
-                "  c0265342 zram: introduce zram memory tracking (4.18)\n"
-                "  a939888e zram: support idle/huge page writeback (5.0)\n"
-                "  a7a03505 zram: split memory-tracking and ac-time tracking (6.8)")
-
-        # 1) 注入 Kconfig 符号（若缺）
-        if "config ZRAM_TRACK_ENTRY_ACTIME" not in kcs:
-            blk = ('config ZRAM_TRACK_ENTRY_ACTIME\n'
-                   '  bool "Track access time of zram entries"\n'
-                   '  depends on ZRAM\n'
-                   '  help\n'
-                   '   With this feature zram tracks access time of every stored\n'
-                   '   entry (page), which can be used for a more fine grained IDLE\n'
-                   '   pages writeback.\n\n')
-            if "config ZRAM_MEMORY_TRACKING" in kcs:
-                kcs = kcs.replace("config ZRAM_MEMORY_TRACKING", blk + "config ZRAM_MEMORY_TRACKING", 1)
-            else:
-                kcs = kcs.rstrip() + "\n\n" + blk
-            open(kc, "w").write(kcs)
-            print("[ACTIME] Kconfig symbol injected")
-
-        # 2) 把 ac_time 相关的守护从 MEMORY_TRACKING 改成 TRACK_ENTRY_ACTIME
-        #    (等价 upstream a7a0350583ba；只改紧邻 ac_time / age_sec 的位置)
-        def rename(s):
-            s = re.sub(r'(#ifdef )CONFIG_ZRAM_MEMORY_TRACKING(\s*\n[^\n]*ac_time)',
-                       r'\1CONFIG_ZRAM_TRACK_ENTRY_ACTIME\2', s)
-            s = re.sub(r'IS_ENABLED\(CONFIG_ZRAM_MEMORY_TRACKING\)(\s*&&[^\n]*age_sec)',
-                       r'IS_ENABLED(CONFIG_ZRAM_TRACK_ENTRY_ACTIME)\1', s)
-            return s
-        changed = False
-        for p in list(hs) + [dv]:
-            if not os.path.exists(p):
-                continue
-            old = open(p).read()
-            new = rename(old)
-            if new != old:
-                open(p, "w").write(new)
-                changed = True
-                print("[ACTIME] renamed guard in", p)
-
-        # 3) 校验：符号存在且至少 2 个文件引用新符号
-        assert "config ZRAM_TRACK_ENTRY_ACTIME" in open(kc).read(), "Kconfig symbol missing after inject"
-        refs = sum("CONFIG_ZRAM_TRACK_ENTRY_ACTIME" in open(p).read()
-                   for p in list(hs) + [dv] if os.path.exists(p))
-        print("[ACTIME] files referencing CONFIG_ZRAM_TRACK_ENTRY_ACTIME:", refs)
-        if refs < 2:
-            raise SystemExit(
-                "FATAL: 守护替换未命中，请按你的 zram 源码手动套用 upstream a7a0350583ba "
-                "(把 ac_time 字段/访问点/idle_store 的 CONFIG_ZRAM_MEMORY_TRACKING 改成 CONFIG_ZRAM_TRACK_ENTRY_ACTIME)")
-        print("[ACTIME] backport OK")
-        PY
-
-    # ===== 改动 2：Re-Kernel 网络 + 原有配置 =====
-    - name: Integrate NoMount, Re-Kernel (network on) & Configure Kernel
-      run: |
-        # ---------- 1. 原生集成 NoMount ----------
+        # 1. 原生集成 NoMount 源码
         curl https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/master/kernel/setup.sh | bash
-
-        # ---------- 2. 原生集成 Re-Kernel（含网络功能）----------
-        git clone https://github.com/Sakion-Team/Re-Kernel.git rekernel_tmp --depth=1
-        if [ -d "rekernel_tmp/Integrate/rekernel" ]; then
-          rm -rf drivers/rekernel && cp -rf rekernel_tmp/Integrate/rekernel drivers/rekernel
-        elif [ -d "rekernel_tmp/Integrate/drivers/rekernel" ]; then
-          rm -rf drivers/rekernel && cp -rf rekernel_tmp/Integrate/drivers/rekernel drivers/rekernel
-        elif [ -d "rekernel_tmp/rekernel" ]; then
-          rm -rf drivers/rekernel && cp -rf rekernel_tmp/rekernel drivers/rekernel
-        fi
-        if [ -f "drivers/rekernel/rekernel.h" ] && ! grep -q "sched/jobctl.h" drivers/rekernel/rekernel.h; then
-          sed -i '1i #include <linux/sched/jobctl.h>' drivers/rekernel/rekernel.h
-        fi
-        # 官方 patches.sh：接 Kconfig/Makefile，hook binder.c 与 signal.c
-        # 网络事件钩子在 rekernel.c 内，由 CONFIG_REKERNEL_NETWORK=y 打开
-        if [ -f "rekernel_tmp/Integrate/patches.sh" ]; then
-          bash rekernel_tmp/Integrate/patches.sh || echo "patches.sh 部分 patch 未命中（老内核常见），继续。"
-        fi
-        grep -q 'rekernel/Kconfig' drivers/Kconfig || sed -i '/endmenu/i\source "drivers/rekernel/Kconfig"' drivers/Kconfig
-        grep -q 'obj-$(CONFIG_REKERNEL)' drivers/Makefile || echo 'obj-$(CONFIG_REKERNEL) += rekernel/' >> drivers/Makefile
-        rm -rf rekernel_tmp
-
-        # ---------- 2b. 补 JOBCTL_TRAP_FREEZE 宏（Re-Kernel rekernel.h 依赖）----------
-        # rekernel.h 的 jobctl_frozen() 用 task->jobctl & JOBCTL_TRAP_FREEZE (bit 23)。
-        # 该宏由 cgroup v2 freezer 引入，4.14 内核没有 → signal.c 报 undeclared。
-        # bit 23 在本内核空闲（现有最高 bit 22=LISTENING），按上游 v5.4 补两个定义即可。
-        JOBCTL_H="include/linux/sched/jobctl.h"
-        if [ -f "$JOBCTL_H" ] && ! grep -q 'JOBCTL_TRAP_FREEZE' "$JOBCTL_H"; then
-          sed -i '/^#define JOBCTL_LISTENING_BIT/a #define JOBCTL_TRAP_FREEZE_BIT\t23\t/* trap for cgroup freezer */' "$JOBCTL_H"
-          sed -i '/^#define JOBCTL_LISTENING[[:space:]]/a #define JOBCTL_TRAP_FREEZE\t(1UL << JOBCTL_TRAP_FREEZE_BIT)' "$JOBCTL_H"
-          echo "[ReKernel] JOBCTL_TRAP_FREEZE (bit 23) 已补入 $JOBCTL_H"
-        fi
-        grep -q 'JOBCTL_TRAP_FREEZE' "$JOBCTL_H" || { echo "❌ 无法注入 JOBCTL_TRAP_FREEZE"; exit 1; }
-
-        # ---------- 3. 追加内核配置开关 ----------
+        # 2. 追加内核配置开关
         CONFIG_FILE="arch/arm64/configs/$KERNEL_DEFCONFIG"
         if [ -f "$CONFIG_FILE" ]; then
           echo "CONFIG_KALLSYMS=y" >> "$CONFIG_FILE"
@@ -200,21 +64,8 @@ jobs:
           echo "CONFIG_USER_NS=y" >> "$CONFIG_FILE"
           echo "CONFIG_PID_NS=y" >> "$CONFIG_FILE"
           echo "CONFIG_NET_NS=y" >> "$CONFIG_FILE"
-
-          # Re-Kernel 网络：官方脚本默认 n，这里强制改 y
-          sed -i 's/^#\?CONFIG_REKERNEL_NETWORK=.*/CONFIG_REKERNEL_NETWORK=y/' "$CONFIG_FILE" || true
-          if ! grep -q '^CONFIG_REKERNEL_NETWORK=y' "$CONFIG_FILE"; then
-            echo "CONFIG_REKERNEL_NETWORK=y" >> "$CONFIG_FILE"
-          fi
-          echo "CONFIG_REKERNEL=y" >> "$CONFIG_FILE"
-          echo "CONFIG_NETFILTER=y" >> "$CONFIG_FILE"
-          echo "CONFIG_NETFILTER_ADVANCED=y" >> "$CONFIG_FILE"
-
-          # ACTIME：符号已在上一背 backport 注入，这里强制开启（不回退 MEMORY_TRACKING）
-          echo "CONFIG_ZRAM_TRACK_ENTRY_ACTIME=y" >> "$CONFIG_FILE"
         fi
-
-        # ---------- 4. AnyKernel3 anykernel.sh ----------
+        # 3. AnyKernel3 anykernel.sh
         printf '%s\n' \
           '### AnyKernel3 Ramdisk Mod Script' \
           '## osm0sis @ xda-developers' \
@@ -222,7 +73,7 @@ jobs:
           '### AnyKernel setup' \
           '# begin properties' \
           "properties() { '" \
-          'kernel.string=APatch Ready Kernel (ReKernel-Net + ZRAM-ACTIME)' \
+          'kernel.string=APatch Ready Custom Kernel (NoMount)' \
           'do.devicecheck=1' \
           'do.modules=0' \
           'do.systemless=1' \
@@ -242,138 +93,21 @@ jobs:
           '' \
           '### AnyKernel install' \
           '' \
+          '## boot shell variables' \
           'block=/dev/block/bootdevice/by-name/boot;' \
           'is_slot_device=1;' \
           'ramdisk_compression=auto;' \
           'patch_vbmeta_flag=auto;' \
           '' \
+          '# import functions/variables and setup patching - see for reference (DO NOT REMOVE)' \
           '. tools/ak3-core.sh;' \
           '' \
+          '# boot install' \
           'split_boot;' \
           '' \
           'flash_boot;' \
           '## end boot install' \
           > AnyKernel3/anykernel.sh
-
-    # ===== 改动 2b：4.14 上 Re-Kernel patches.sh 的编译/链接兼容修复 =====
-    - name: Fix Re-Kernel build on kernel 4.14 (TF_UPDATE_TXN / SIGNAL / jobctl.h / cfg)
-      run: |
-        python3 - <<'PY'
-        import re, os, sys
-
-        def die(msg):
-            print("❌ " + msg)
-            sys.exit(1)
-
-        # ---- A) TF_UPDATE_TXN：上游 5.17 (commit 9864bb4) 才引入，4.14 的
-        #         uapi binder.h 的 enum transaction_flags 里没有它，而
-        #         patches.sh 注入 binder.c 的代码用到了 -> 补 0x40（本内核空闲）。
-        bh = "include/uapi/linux/android/binder.h"
-        if not os.path.exists(bh):
-            die("找不到 " + bh)
-        s = open(bh).read()
-        if "TF_UPDATE_TXN" not in s:
-            m = re.search(r'(enum transaction_flags\s*\{)(.*?)(\};)', s, re.S)
-            if not m:
-                die("找不到 enum transaction_flags，无法注入 TF_UPDATE_TXN")
-            body = m.group(2).rstrip()
-            # 枚举项末尾常带行尾注释（如 TF_ACCEPT_FDS = 0x10, /* ... */），
-            # 先剥离注释再判断尾逗号，否则会生成 ", ," 空枚举项导致编译失败。
-            bare = re.sub(r'/\*.*?\*/', '', body, flags=re.S).rstrip()
-            if not bare.endswith(','):
-                body += ','
-            body += '\n\tTF_UPDATE_TXN = 0x40, /* update outdated pending async txn */\n'
-            s = s[:m.start(2)] + body + s[m.end(2):]
-            open(bh, "w").write(s)
-            print("[4.14-fix] TF_UPDATE_TXN=0x40 已注入", bh)
-        else:
-            print("[4.14-fix] TF_UPDATE_TXN 已存在，跳过")
-        if "TF_UPDATE_TXN" not in open(bh).read():
-            die("TF_UPDATE_TXN 注入校验失败")
-
-        # ---- B) SIGNAL 枚举撞名：rekernel.h 的 enum report_type 与
-        #         oneplus/op_freezer.h 的 enum message_type 都有枚举子 SIGNAL；
-        #         binder.c 同时 include 两者 -> redefinition of enumerator。
-        #         只改 rekernel 侧三处（rekernel.h/.c、signal.c），数值不变。
-        rh, rc, sc = "drivers/rekernel/rekernel.h", "drivers/rekernel/rekernel.c", "kernel/signal.c"
-        for p in (rh, rc, sc):
-            if not os.path.exists(p):
-                die("找不到 " + p)
-
-        s = open(rh).read()
-        s, n = re.subn(r'(enum report_type\s*\{)([^}]*?)(\bSIGNAL\b)',
-                       lambda mm: mm.group(1) + mm.group(2) + "RK_SIGNAL",
-                       s, count=1, flags=re.S)
-        if n != 1 and "RK_SIGNAL" not in s:
-            die("rekernel.h enum report_type 中未找到 SIGNAL")
-        open(rh, "w").write(s)
-        print("[4.14-fix] rekernel.h: SIGNAL -> RK_SIGNAL (n=%d)" % n)
-
-        s = open(rc).read()
-        s, n = re.subn(r'\bcase SIGNAL\b', 'case RK_SIGNAL', s)
-        if n < 1 and "case RK_SIGNAL" not in s:
-            die("rekernel.c 中未找到 case SIGNAL:")
-        open(rc, "w").write(s)
-        print("[4.14-fix] rekernel.c: case SIGNAL -> case RK_SIGNAL (%d)" % n)
-
-        s = open(sc).read()
-        s, n = re.subn(r'rekernel_report\(SIGNAL\b', 'rekernel_report(RK_SIGNAL', s)
-        if n < 1 and "rekernel_report(RK_SIGNAL" not in s:
-            die("signal.c 中未找到 rekernel_report(SIGNAL, ...)")
-        open(sc, "w").write(s)
-        print("[4.14-fix] signal.c: rekernel_report(SIGNAL -> RK_SIGNAL (%d)" % n)
-
-        blk = re.search(r'enum report_type\s*\{(.*?)\};', open(rh).read(), re.S).group(1)
-        if re.search(r'\bSIGNAL\b', blk):
-            die("rekernel.h report_type 仍残留 SIGNAL")
-        assert "case RK_SIGNAL" in open(rc).read()
-        assert "rekernel_report(RK_SIGNAL" in open(sc).read()
-        print("[4.14-fix] SIGNAL 撞名修复校验通过")
-
-        # ---- C) rekernel.h 缺 #include <linux/sched/jobctl.h> ----
-        #         patches.sh 第一步 cp -rp 原始 rekernel/* 覆盖了第 6 步注入的
-        #         include；rekernel.c 单独 include rekernel.h 时看不到
-        #         JOBCTL_TRAP_FREEZE（signal.c 因 patches.sh 自己注入了
-        #         jobctl.h include 才没报）。宏已在第 6 步补入 jobctl.h，这里
-        #         幂等补回 include，放在 #define __REKERNEL_H 之后。
-        s = open(rh).read()
-        if "sched/jobctl.h" not in s:
-            s2 = re.sub(r'(#define\s+__REKERNEL_H\s*\n)',
-                        r'\1#include <linux/sched/jobctl.h>\n', s, count=1)
-            if s2 == s:  # 没匹配到 guard，兜底放文件头
-                s2 = "#include <linux/sched/jobctl.h>\n" + s
-            open(rh, "w").write(s2)
-            print("[4.14-fix] rekernel.h: 补回 #include <linux/sched/jobctl.h>")
-        else:
-            print("[4.14-fix] rekernel.h 已含 jobctl.h include，跳过")
-        if "sched/jobctl.h" not in open(rh).read():
-            die("rekernel.h jobctl.h include 注入失败")
-
-        # ---- D) 链接期 duplicate symbol: cfg ----
-        #         rekernel.c 的 `struct netlink_kernel_cfg cfg` 是全局变量（无 static），
-        #         与本内核 drivers/input/misc/vl53L1/stmvl53l1_ipp_nl.c 的全局 cfg
-        #         同名，ld.lld 链接 vmlinux 时报重复定义。改为 static + 专属名
-        #         rekernel_cfg，并同步唯一的 &cfg 引用（netlink_kernel_create）。
-        rk_c = "drivers/rekernel/rekernel.c"
-        s = open(rk_c).read()
-        if "static struct netlink_kernel_cfg rekernel_cfg" not in s:
-            s, n1 = re.subn(r'\bstruct\s+netlink_kernel_cfg\s+cfg\b',
-                            'static struct netlink_kernel_cfg rekernel_cfg', s, count=1)
-            s, n2 = re.subn(r'(&)\s*cfg\b', r'\1rekernel_cfg', s)
-            if n1 != 1:
-                die("rekernel.c 中未找到 struct netlink_kernel_cfg cfg 定义")
-            if n2 < 1:
-                die("rekernel.c 中未找到 &cfg 引用")
-            open(rk_c, "w").write(s)
-            print("[4.14-fix] rekernel.c: cfg -> static rekernel_cfg (定义1处, &引用%d处)" % n2)
-        else:
-            print("[4.14-fix] rekernel.c cfg 已改名，跳过")
-        src = open(rk_c).read()
-        if "static struct netlink_kernel_cfg rekernel_cfg" not in src or re.search(r'&cfg\b', src):
-            die("rekernel.c cfg 改名校验失败")
-        print("[4.14-fix] cfg 撞名修复校验通过")
-        PY
-
     - name: Build Kernel & Package Zip
       run: |
         export ARCH=arm64
@@ -392,15 +126,11 @@ jobs:
         echo "🔧 注入关键配置到 out/.config（防止 fragment / olddefconfig 覆盖）..."
         echo "CONFIG_ZRAM=y" >> out/.config
         echo "CONFIG_ZRAM_WRITEBACK=y" >> out/.config
-        echo "CONFIG_ZRAM_TRACK_ENTRY_ACTIME=y" >> out/.config
         echo "CONFIG_BLK_DEV_LOOP_MIN_COUNT=128" >> out/.config
-        echo "CONFIG_REKERNEL=y" >> out/.config
-        echo "CONFIG_REKERNEL_NETWORK=y" >> out/.config
-        echo "CONFIG_NETFILTER=y" >> out/.config
         make $KERNEL_CMDLINE olddefconfig CC="ccache clang-14"
         echo ""
-        echo "🔍 检查 out/.config 关键项:"
-        grep -E "^CONFIG_ZRAM=|^CONFIG_ZRAM_WRITEBACK=|^CONFIG_ZRAM_TRACK_ENTRY_ACTIME=|^CONFIG_ZSMALLOC=|^CONFIG_BLK_DEV_LOOP|^CONFIG_REKERNEL|^CONFIG_NETFILTER=" out/.config || echo "(未匹配到)"
+        echo "🔍 检查 out/.config 中的 ZRAM / LOOP 配置:"
+        grep -E "^CONFIG_ZRAM=|^CONFIG_ZRAM_WRITEBACK=|^CONFIG_ZSMALLOC=|^CONFIG_BLK_DEV_LOOP" out/.config || echo "(未匹配到)"
         if ! grep -q "^CONFIG_ZRAM_WRITEBACK=y" out/.config; then
           echo "⚠️ CONFIG_ZRAM_WRITEBACK 未生效，强制恢复..."
           echo "CONFIG_ZRAM=y" >> out/.config
@@ -409,42 +139,32 @@ jobs:
           make $KERNEL_CMDLINE olddefconfig CC="ccache clang-14"
         fi
         if grep -q "^CONFIG_ZRAM_WRITEBACK=y" out/.config; then
-          echo "✅ CONFIG_ZRAM_WRITEBACK=y 生效"
+          echo "✅ CONFIG_ZRAM_WRITEBACK=y 最终确认生效"
         else
-          echo "❌ CONFIG_ZRAM_WRITEBACK 无法启用:"
+          echo "❌ CONFIG_ZRAM_WRITEBACK 无法启用，Kconfig 依赖信息:"
           sed -n '/config ZRAM_WRITEBACK/,/^$/p' drivers/block/zram/Kconfig || true
           exit 1
         fi
-        if grep -q "^CONFIG_ZRAM_TRACK_ENTRY_ACTIME=y" out/.config; then
-          echo "✅ CONFIG_ZRAM_TRACK_ENTRY_ACTIME=y 生效"
-        else
-          echo "❌ CONFIG_ZRAM_TRACK_ENTRY_ACTIME 被 olddefconfig 丢弃，Kconfig:"
-          sed -n '/config ZRAM_TRACK_ENTRY_ACTIME/,/^$/p' drivers/block/zram/Kconfig || true
-          exit 1
-        fi
-        if grep -q "^CONFIG_REKERNEL_NETWORK=y" out/.config; then
-          echo "✅ Re-Kernel 网络 CONFIG_REKERNEL_NETWORK=y 生效"
-        else
-          echo "❌ CONFIG_REKERNEL_NETWORK 未生效:"
-          grep -n 'rekernel' drivers/Kconfig drivers/Makefile || true
-          exit 1
-        fi
         if grep -q "^CONFIG_BLK_DEV_LOOP_MIN_COUNT=128" out/.config; then
-          echo "✅ CONFIG_BLK_DEV_LOOP_MIN_COUNT=128 生效"
+          echo "✅ CONFIG_BLK_DEV_LOOP_MIN_COUNT=128 最终确认生效"
         else
           echo "⚠️ CONFIG_BLK_DEV_LOOP_MIN_COUNT 未生效，当前值:"
           grep -E "^CONFIG_BLK_DEV_LOOP" out/.config || true
         fi
         echo ""
-        echo "🔍 zram_drv.c writeback_limit: $(grep -c 'writeback_limit' drivers/block/zram/zram_drv.c 2>/dev/null || echo 0) 处"
-
+        echo "🔍 检查 zram_drv.c 是否包含 writeback_limit 代码:"
+        if grep -q "writeback_limit" drivers/block/zram/zram_drv.c; then
+          echo "✅ 源码包含 writeback_limit 代码，共 $(grep -c "writeback_limit" drivers/block/zram/zram_drv.c) 处"
+        else
+          echo "⚠️ 源码不含 writeback_limit（backport 可能缺失），但 CONFIG_ZRAM_WRITEBACK 已开"
+        fi
         make $KERNEL_CMDLINE CC="ccache clang-14" -j$(nproc --all)
         cp out/arch/arm64/boot/Image AnyKernel3/
         cd AnyKernel3
-        zip -r9 "../OP7-OOS11-kernel-APatchReady20261116.zip" * -x README.md
+        zip -r9 "../OP7-OOS11-kernel-APatchReady20261216.zip" * -x README.md
         cd ..
     - name: Upload Kernel Zip
       uses: actions/upload-artifact@v4
       with:
-        name: OP7-OOS11-kernel-APatchReady20261116
+        name: OP7-OOS11-kernel-APatchReady20261216
         path: "*.zip"
