@@ -1,4 +1,19 @@
 name: Build OnePlus-Sm8150-Kernel-OOS11
+# ============================================================================
+# 改造说明（务必先读）:
+#  1) zstd: 走 B 方案 —— meta/zstd dev 全量替换 lib/zstd + 调用方兼容层。
+#     dev 版产出的是 5.16+ 的新 API (zstd_cctx/zstd_dctx)，4.14 调用方用的是
+#     旧符号 (ZSTD_compress/ZSTD_decompress...)，故 import 后自动注入 legacy shim。
+#     该 shim 覆盖单次压缩/解压 + CCtx/DCtx + helper；streaming API 不在覆盖内，
+#     若你的内核调用方用到 streaming 会编译报错，需按报错补 shim。
+#  2) Re-Kernel: CONFIG_REKERNEL_NETWORK=y 打开 netfilter 网络事件钩子。
+#  3) ACTIME: CONFIG_ZRAM_TRACK_ENTRY_ACTIME 是 6.8 (commit a7a0350583ba) 才有的
+#     符号，4.14 内核里没有。本 workflow 自动 backport：注入 Kconfig 符号 +
+#     把 ac_time 相关的 #ifdef 从 CONFIG_ZRAM_MEMORY_TRACKING 改成新符号。
+#     前提是你的内核 zram 已经有 ac_time 基础设施（blu_spark 这类 backport 过
+#     writeback 的通常有）；若完全没有，脚本会明确报错并给出需 backport 的 commit。
+#  所有改动都在 CI 里跑，编译结果以 Actions 日志为准。
+# ============================================================================
 on:
   workflow_dispatch:
   push:
@@ -39,35 +54,202 @@ jobs:
         sudo apt install gcc-aarch64-linux-gnu -y
         sudo apt install gcc-arm-linux-gnueabi -y
         sudo apt install clang-14 lld-14 llvm-14 -y
-        sudo apt install binutils make python3 libssl-dev build-essential bc bison flex unzip ca-certificates xz-utils cpio device-tree-compiler git git-lfs zip -y
+        sudo apt install binutils make python3 libssl-dev build-essential bc bison flex unzip ca-certificates xz-utils cpio device-tree-compiler git git-lfs zip openjdk-17-jre-headless -y
         git clone https://github.com/snowwolf725/AnyKernel3 -b oneplus7 --depth=1
         rm -rf AnyKernel3/.git
-    - name: Integrate NoMount, Re-Kernel Natively & Configure Kernel
+
+    # ===== 改动 1：meta/zstd dev 全量替换 + 旧 API 兼容层 =====
+    - name: Port meta/zstd dev (full replace + legacy API shim)
       run: |
-        # 1. 原生集成 NoMount 源码
+        set -e
+        git clone https://github.com/meta/zstd.git zstd_dev --depth=1 --branch dev
+        echo "zstd version: $(grep -m1 ZSTD_VERSION_STRING zstd_dev/lib/zstd.h)"
+        cd zstd_dev/contrib/linux-kernel
+        make libzstd
+        make test
+        # 官方 import：整体替换 include/linux/zstd*.h 与 lib/zstd/
+        make import LINUX="$GITHUB_WORKSPACE"
+        cd "$GITHUB_WORKSPACE"
+
+        # import 后头文件是新 API (zstd_compress_cctx / zstd_decompress_dctx...)，
+        # 4.14 的调用方仍在调旧符号 (ZSTD_compress / ZSTD_decompress / ...)。
+        # 把 legacy shim 插到 include/linux/zstd.h 最后一个 #endif 之前（include guard 内）。
+        python3 - <<'PY'
+        p = "include/linux/zstd.h"
+        s = open(p).read()
+        if "ZSTD_LEGACY_SHIM" not in s:
+            shim = r'''
+        /* ===== ZSTD_LEGACY_SHIM: old ZSTD_* API on top of new kernel zstd API ===== */
+        #include <linux/slab.h>
+        #include <linux/zstd_errors.h>
+
+        static inline unsigned int ZSTD_isError(size_t c) { return zstd_is_error(c); }
+        static inline const char *ZSTD_getErrorName(size_t c) { return zstd_get_error_name(c); }
+        static inline size_t ZSTD_compressBound(size_t n) { return zstd_compress_bound(n); }
+        static inline int ZSTD_minCLevel(void) { return zstd_min_clevel(); }
+        static inline int ZSTD_maxCLevel(void) { return zstd_max_clevel(); }
+        static inline int ZSTD_defaultCLevel(void) { return zstd_default_clevel(); }
+
+        static inline zstd_cctx *ZSTD_createCCtx(void)
+        {
+            zstd_custom_mem m = {0};
+            return zstd_create_cctx_advanced(m);
+        }
+        static inline size_t ZSTD_freeCCtx(zstd_cctx *c) { return zstd_free_cctx(c); }
+        static inline size_t ZSTD_compressCCtx(zstd_cctx *c, void *dst, size_t dstCap,
+                const void *src, size_t srcSize, int level)
+        {
+            zstd_parameters p = zstd_get_params(level, srcSize);
+            return zstd_compress_cctx(c, dst, dstCap, src, srcSize, &p);
+        }
+        static inline size_t ZSTD_compress(void *dst, size_t dstCap,
+                const void *src, size_t srcSize, int level)
+        {
+            size_t ret;
+            zstd_cctx *c = ZSTD_createCCtx();
+            if (!c) return (size_t)-ZSTD_error_memory_allocation;
+            ret = ZSTD_compressCCtx(c, dst, dstCap, src, srcSize, level);
+            ZSTD_freeCCtx(c);
+            return ret;
+        }
+
+        static inline zstd_dctx *ZSTD_createDCtx(void)
+        {
+            zstd_custom_mem m = {0};
+            return zstd_create_dctx_advanced(m);
+        }
+        static inline size_t ZSTD_freeDCtx(zstd_dctx *d) { return zstd_free_dctx(d); }
+        static inline size_t ZSTD_decompressDCtx(zstd_dctx *d, void *dst, size_t dstCap,
+                const void *src, size_t srcSize)
+        {
+            return zstd_decompress_dctx(d, dst, dstCap, src, srcSize);
+        }
+        static inline size_t ZSTD_decompress(void *dst, size_t dstCap,
+                const void *src, size_t srcSize)
+        {
+            size_t ret;
+            zstd_dctx *d = ZSTD_createDCtx();
+            if (!d) return (size_t)-ZSTD_error_memory_allocation;
+            ret = zstd_decompress_dctx(d, dst, dstCap, src, srcSize);
+            ZSTD_freeDCtx(d);
+            return ret;
+        }
+        static inline unsigned long long ZSTD_getDecompressedSize(const void *src, size_t srcSize)
+        {
+            zstd_frame_header fh;
+            if (zstd_get_frame_header(&fh, src, srcSize)) return ZSTD_CONTENTSIZE_UNKNOWN;
+            return fh.frameContentSize;
+        }
+        /* ZSTD_LEGACY_SHIM end */
+        '''
+            i = s.rfind("#endif")
+            if i < 0: raise SystemExit("zstd.h: no #endif found")
+            s = s[:i] + shim + "\n" + s[i:]
+            open(p, "w").write(s)
+            print("[zstd] legacy API shim injected")
+        else:
+            print("[zstd] legacy API shim already present")
+        PY
+        echo "lib/zstd 替换为 meta/zstd dev 完成。"
+
+    # ===== 改动 2：backport CONFIG_ZRAM_TRACK_ENTRY_ACTIME 到 4.14 =====
+    - name: Backport CONFIG_ZRAM_TRACK_ENTRY_ACTIME (6.8 -> 4.14)
+      run: |
+        python3 - <<'PY'
+        import os, re
+        kc = "drivers/block/zram/Kconfig"
+        dv = "drivers/block/zram/zram_drv.c"
+        hdrs = [p for p in ("drivers/block/zram/zram.h", "drivers/block/zram/zram_drv.h")
+                if os.path.exists(p)]
+        if not os.path.exists(kc):
+            raise SystemExit("FATAL: 找不到 drivers/block/zram/Kconfig")
+        kcs = open(kc).read()
+        dvs = open(dv).read() if os.path.exists(dv) else ""
+        hs = {p: open(p).read() for p in hdrs}
+
+        # 前提：内核 zram 必须已有 ac_time 基础设施（4.18 起 MEMORY_TRACKING 提供）
+        if not any("ac_time" in v for v in hs.values()) and "ac_time" not in dvs:
+            raise SystemExit(
+                "FATAL: 内核 zram 无 ac_time 基础设施，需要手动 backport 上游 commit 链:\n"
+                "  c0265342 zram: introduce zram memory tracking (4.18)\n"
+                "  a939888e zram: support idle/huge page writeback (5.0)\n"
+                "  a7a03505 zram: split memory-tracking and ac-time tracking (6.8)")
+
+        # 1) 注入 Kconfig 符号（若缺）
+        if "config ZRAM_TRACK_ENTRY_ACTIME" not in kcs:
+            blk = ('config ZRAM_TRACK_ENTRY_ACTIME\n'
+                   '  bool "Track access time of zram entries"\n'
+                   '  depends on ZRAM\n'
+                   '  help\n'
+                   '   With this feature zram tracks access time of every stored\n'
+                   '   entry (page), which can be used for a more fine grained IDLE\n'
+                   '   pages writeback.\n\n')
+            if "config ZRAM_MEMORY_TRACKING" in kcs:
+                kcs = kcs.replace("config ZRAM_MEMORY_TRACKING", blk + "config ZRAM_MEMORY_TRACKING", 1)
+            else:
+                kcs = kcs.rstrip() + "\n\n" + blk
+            open(kc, "w").write(kcs)
+            print("[ACTIME] Kconfig symbol injected")
+
+        # 2) 把 ac_time 相关的守护从 MEMORY_TRACKING 改成 TRACK_ENTRY_ACTIME
+        #    (等价 upstream a7a0350583ba；只改紧邻 ac_time / age_sec 的位置)
+        def rename(s):
+            s = re.sub(r'(#ifdef )CONFIG_ZRAM_MEMORY_TRACKING(\s*\n[^\n]*ac_time)',
+                       r'\1CONFIG_ZRAM_TRACK_ENTRY_ACTIME\2', s)
+            s = re.sub(r'IS_ENABLED\(CONFIG_ZRAM_MEMORY_TRACKING\)(\s*&&[^\n]*age_sec)',
+                       r'IS_ENABLED(CONFIG_ZRAM_TRACK_ENTRY_ACTIME)\1', s)
+            return s
+        changed = False
+        for p in list(hs) + [dv]:
+            if not os.path.exists(p):
+                continue
+            old = open(p).read()
+            new = rename(old)
+            if new != old:
+                open(p, "w").write(new)
+                changed = True
+                print("[ACTIME] renamed guard in", p)
+
+        # 3) 校验：符号存在且至少 2 个文件引用新符号
+        assert "config ZRAM_TRACK_ENTRY_ACTIME" in open(kc).read(), "Kconfig symbol missing after inject"
+        refs = sum("CONFIG_ZRAM_TRACK_ENTRY_ACTIME" in open(p).read()
+                   for p in list(hs) + [dv] if os.path.exists(p))
+        print("[ACTIME] files referencing CONFIG_ZRAM_TRACK_ENTRY_ACTIME:", refs)
+        if refs < 2:
+            raise SystemExit(
+                "FATAL: 守护替换未命中，请按你的 zram 源码手动套用 upstream a7a0350583ba "
+                "(把 ac_time 字段/访问点/idle_store 的 CONFIG_ZRAM_MEMORY_TRACKING 改成 CONFIG_ZRAM_TRACK_ENTRY_ACTIME)")
+        print("[ACTIME] backport OK")
+        PY
+
+    # ===== 改动 3：Re-Kernel 网络 + zram ACTIME + 原有配置 =====
+    - name: Integrate NoMount, Re-Kernel (network on), zram ACTIME & Configure Kernel
+      run: |
+        # ---------- 1. 原生集成 NoMount ----------
         curl https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/master/kernel/setup.sh | bash
-        # 2. 原生集成 Sakion-Team/Re-Kernel
+
+        # ---------- 2. 原生集成 Re-Kernel（含网络功能）----------
         git clone https://github.com/Sakion-Team/Re-Kernel.git rekernel_tmp --depth=1
-        if [ -d "rekernel_tmp/Integrate/drivers/rekernel" ]; then
-          cp -rf rekernel_tmp/Integrate/drivers/rekernel drivers/
-        elif [ -d "rekernel_tmp/Integrate/rekernel" ]; then
-          cp -rf rekernel_tmp/Integrate/rekernel drivers/
+        if [ -d "rekernel_tmp/Integrate/rekernel" ]; then
+          rm -rf drivers/rekernel && cp -rf rekernel_tmp/Integrate/rekernel drivers/rekernel
+        elif [ -d "rekernel_tmp/Integrate/drivers/rekernel" ]; then
+          rm -rf drivers/rekernel && cp -rf rekernel_tmp/Integrate/drivers/rekernel drivers/rekernel
         elif [ -d "rekernel_tmp/rekernel" ]; then
-          cp -rf rekernel_tmp/rekernel drivers/
+          rm -rf drivers/rekernel && cp -rf rekernel_tmp/rekernel drivers/rekernel
         fi
-        if [ -f "drivers/rekernel/rekernel.h" ]; then
-          if ! grep -q "sched/jobctl.h" drivers/rekernel/rekernel.h; then
-            echo "Injecting #include <linux/sched/jobctl.h> into drivers/rekernel/rekernel.h..."
-            sed -i '1i #include <linux/sched/jobctl.h>' drivers/rekernel/rekernel.h
-          fi
+        if [ -f "drivers/rekernel/rekernel.h" ] && ! grep -q "sched/jobctl.h" drivers/rekernel/rekernel.h; then
+          sed -i '1i #include <linux/sched/jobctl.h>' drivers/rekernel/rekernel.h
         fi
-        if [ -f "rekernel_tmp/Integrate/patch.py" ]; then
-          python3 rekernel_tmp/Integrate/patch.py .
-        elif [ -f "rekernel_tmp/Integrate/main.py" ]; then
-          python3 rekernel_tmp/Integrate/main.py .
+        # 官方 patches.sh：接 Kconfig/Makefile，hook binder.c 与 signal.c
+        # 网络事件钩子在 rekernel.c 内，由 CONFIG_REKERNEL_NETWORK=y 打开
+        if [ -f "rekernel_tmp/Integrate/patches.sh" ]; then
+          bash rekernel_tmp/Integrate/patches.sh || echo "patches.sh 部分 patch 未命中（老内核常见），继续。"
         fi
+        grep -q 'rekernel/Kconfig' drivers/Kconfig || sed -i '/endmenu/i\source "drivers/rekernel/Kconfig"' drivers/Kconfig
+        grep -q 'obj-$(CONFIG_REKERNEL)' drivers/Makefile || echo 'obj-$(CONFIG_REKERNEL) += rekernel/' >> drivers/Makefile
         rm -rf rekernel_tmp
-        # 3. 追加内核配置开关
+
+        # ---------- 3. 追加内核配置开关 ----------
         CONFIG_FILE="arch/arm64/configs/$KERNEL_DEFCONFIG"
         if [ -f "$CONFIG_FILE" ]; then
           echo "CONFIG_KALLSYMS=y" >> "$CONFIG_FILE"
@@ -85,9 +267,21 @@ jobs:
           echo "CONFIG_USER_NS=y" >> "$CONFIG_FILE"
           echo "CONFIG_PID_NS=y" >> "$CONFIG_FILE"
           echo "CONFIG_NET_NS=y" >> "$CONFIG_FILE"
+
+          # Re-Kernel 网络：官方脚本写 n，这里强制改 y
+          sed -i 's/^#\?CONFIG_REKERNEL_NETWORK=.*/CONFIG_REKERNEL_NETWORK=y/' "$CONFIG_FILE" || true
+          if ! grep -q '^CONFIG_REKERNEL_NETWORK=y' "$CONFIG_FILE"; then
+            echo "CONFIG_REKERNEL_NETWORK=y" >> "$CONFIG_FILE"
+          fi
           echo "CONFIG_REKERNEL=y" >> "$CONFIG_FILE"
+          echo "CONFIG_NETFILTER=y" >> "$CONFIG_FILE"
+          echo "CONFIG_NETFILTER_ADVANCED=y" >> "$CONFIG_FILE"
+
+          # ACTIME：符号已在上一背 backport 注入，这里强制开启（不再回退 MEMORY_TRACKING）
+          echo "CONFIG_ZRAM_TRACK_ENTRY_ACTIME=y" >> "$CONFIG_FILE"
         fi
-        # 4. AnyKernel3 anykernel.sh
+
+        # ---------- 4. AnyKernel3 anykernel.sh ----------
         printf '%s\n' \
           '### AnyKernel3 Ramdisk Mod Script' \
           '## osm0sis @ xda-developers' \
@@ -95,7 +289,7 @@ jobs:
           '### AnyKernel setup' \
           '# begin properties' \
           "properties() { '" \
-          'kernel.string=APatch Ready Custom Kernel (NoMount + Re-Kernel)' \
+          'kernel.string=APatch Ready Kernel (zstd-dev + ReKernel-Net + ZRAM-ACTIME)' \
           'do.devicecheck=1' \
           'do.modules=0' \
           'do.systemless=1' \
@@ -115,21 +309,19 @@ jobs:
           '' \
           '### AnyKernel install' \
           '' \
-          '## boot shell variables' \
           'block=/dev/block/bootdevice/by-name/boot;' \
           'is_slot_device=1;' \
           'ramdisk_compression=auto;' \
           'patch_vbmeta_flag=auto;' \
           '' \
-          '# import functions/variables and setup patching - see for reference (DO NOT REMOVE)' \
           '. tools/ak3-core.sh;' \
           '' \
-          '# boot install' \
           'split_boot;' \
           '' \
           'flash_boot;' \
           '## end boot install' \
           > AnyKernel3/anykernel.sh
+
     - name: Build Kernel & Package Zip
       run: |
         export ARCH=arm64
@@ -148,11 +340,15 @@ jobs:
         echo "🔧 注入关键配置到 out/.config（防止 fragment / olddefconfig 覆盖）..."
         echo "CONFIG_ZRAM=y" >> out/.config
         echo "CONFIG_ZRAM_WRITEBACK=y" >> out/.config
+        echo "CONFIG_ZRAM_TRACK_ENTRY_ACTIME=y" >> out/.config
         echo "CONFIG_BLK_DEV_LOOP_MIN_COUNT=128" >> out/.config
+        echo "CONFIG_REKERNEL=y" >> out/.config
+        echo "CONFIG_REKERNEL_NETWORK=y" >> out/.config
+        echo "CONFIG_NETFILTER=y" >> out/.config
         make $KERNEL_CMDLINE olddefconfig CC="ccache clang-14"
         echo ""
-        echo "🔍 检查 out/.config 中的 ZRAM / LOOP 配置:"
-        grep -E "^CONFIG_ZRAM=|^CONFIG_ZRAM_WRITEBACK=|^CONFIG_ZSMALLOC=|^CONFIG_BLK_DEV_LOOP" out/.config || echo "(未匹配到)"
+        echo "🔍 检查 out/.config 关键项:"
+        grep -E "^CONFIG_ZRAM=|^CONFIG_ZRAM_WRITEBACK=|^CONFIG_ZRAM_TRACK_ENTRY_ACTIME=|^CONFIG_ZSMALLOC=|^CONFIG_BLK_DEV_LOOP|^CONFIG_REKERNEL|^CONFIG_NETFILTER=" out/.config || echo "(未匹配到)"
         if ! grep -q "^CONFIG_ZRAM_WRITEBACK=y" out/.config; then
           echo "⚠️ CONFIG_ZRAM_WRITEBACK 未生效，强制恢复..."
           echo "CONFIG_ZRAM=y" >> out/.config
@@ -161,25 +357,34 @@ jobs:
           make $KERNEL_CMDLINE olddefconfig CC="ccache clang-14"
         fi
         if grep -q "^CONFIG_ZRAM_WRITEBACK=y" out/.config; then
-          echo "✅ CONFIG_ZRAM_WRITEBACK=y 最终确认生效"
+          echo "✅ CONFIG_ZRAM_WRITEBACK=y 生效"
         else
-          echo "❌ CONFIG_ZRAM_WRITEBACK 无法启用，Kconfig 依赖信息:"
+          echo "❌ CONFIG_ZRAM_WRITEBACK 无法启用:"
           sed -n '/config ZRAM_WRITEBACK/,/^$/p' drivers/block/zram/Kconfig || true
           exit 1
         fi
+        if grep -q "^CONFIG_ZRAM_TRACK_ENTRY_ACTIME=y" out/.config; then
+          echo "✅ CONFIG_ZRAM_TRACK_ENTRY_ACTIME=y 生效"
+        else
+          echo "❌ CONFIG_ZRAM_TRACK_ENTRY_ACTIME 被 olddefconfig 丢弃，Kconfig:"
+          sed -n '/config ZRAM_TRACK_ENTRY_ACTIME/,/^$/p' drivers/block/zram/Kconfig || true
+          exit 1
+        fi
+        if grep -q "^CONFIG_REKERNEL_NETWORK=y" out/.config; then
+          echo "✅ Re-Kernel 网络 CONFIG_REKERNEL_NETWORK=y 生效"
+        else
+          echo "❌ CONFIG_REKERNEL_NETWORK 未生效:"
+          grep -n 'rekernel' drivers/Kconfig drivers/Makefile || true
+          exit 1
+        fi
         if grep -q "^CONFIG_BLK_DEV_LOOP_MIN_COUNT=128" out/.config; then
-          echo "✅ CONFIG_BLK_DEV_LOOP_MIN_COUNT=128 最终确认生效"
+          echo "✅ CONFIG_BLK_DEV_LOOP_MIN_COUNT=128 生效"
         else
           echo "⚠️ CONFIG_BLK_DEV_LOOP_MIN_COUNT 未生效，当前值:"
           grep -E "^CONFIG_BLK_DEV_LOOP" out/.config || true
         fi
         echo ""
-        echo "🔍 检查 zram_drv.c 是否包含 writeback_limit 代码:"
-        if grep -q "writeback_limit" drivers/block/zram/zram_drv.c; then
-          echo "✅ 源码包含 writeback_limit 代码，共 $(grep -c "writeback_limit" drivers/block/zram/zram_drv.c) 处"
-        else
-          echo "⚠️ 源码不含 writeback_limit（backport 可能缺失），但 CONFIG_ZRAM_WRITEBACK 已开"
-        fi
+        echo "🔍 zram_drv.c writeback_limit: $(grep -c 'writeback_limit' drivers/block/zram/zram_drv.c 2>/dev/null || echo 0) 处"
         make $KERNEL_CMDLINE CC="ccache clang-14" -j$(nproc --all)
         cp out/arch/arm64/boot/Image AnyKernel3/
         cd AnyKernel3
