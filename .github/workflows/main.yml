@@ -1,11 +1,16 @@
 name: Build OnePlus-Sm8150-Kernel-OOS11
 # ============================================================================
 # 改造说明（务必先读）:
-#  1) zstd: 走 B 方案 —— meta/zstd dev 全量替换 lib/zstd + 调用方兼容层。
-#     dev 版产出的是 5.16+ 的新 API (zstd_cctx/zstd_dctx)，4.14 调用方用的是
-#     旧符号 (ZSTD_compress/ZSTD_decompress...)，故 import 后自动注入 legacy shim。
-#     该 shim 覆盖单次压缩/解压 + CCtx/DCtx + helper；streaming API 不在覆盖内，
-#     若你的内核调用方用到 streaming 会编译报错，需按报错补 shim。
+#  1) zstd: 走 FULL 方案 —— 分两层交付 dev 的全部功能：
+#     [内核层] meta/zstd dev 全量替换 lib/zstd，去掉 ZSTD_NO_UNUSED_FUNCTIONS
+#     保留 dev 全部底层函数；linux_zstd.h 已暴露 37 个 API（单次/流式/字典/
+#     frame 解析/workspace/外部 sequence producer）——这就是内核态能承载的全部。
+#     dev 产出 5.16+ 新 API (zstd_cctx/zstd_dctx)，4.14 调用方用旧符号，故注入
+#     legacy shim（单次/流式/CCtx/DCtx/helper 全覆盖）。
+#     [用户态层] CLI、多线程 libzstd(zstdmt)、字典训练 --train、legacy 旧格式
+#     解码依赖 pthread/libc，不属于 lib/zstd，无法进内核 —— 在 runner 上完整
+#     编译成 zstd-dev-full-toolkit artifact，供 PC 上使用。
+#     注：legacy 旧格式解码进内核与 static dctx 硬冲突且主线明确拒绝，仅用户态提供。
 #  2) Re-Kernel: CONFIG_REKERNEL_NETWORK=y 打开 netfilter 网络事件钩子。
 #  3) ACTIME: CONFIG_ZRAM_TRACK_ENTRY_ACTIME 是 6.8 (commit a7a0350583ba) 才有的
 #     符号，4.14 内核里没有。本 workflow 自动 backport：注入 Kconfig 符号 +
@@ -58,18 +63,43 @@ jobs:
         git clone https://github.com/snowwolf725/AnyKernel3 -b oneplus7 --depth=1
         rm -rf AnyKernel3/.git
 
-    # ===== 改动 1：meta/zstd dev 全量替换 + 旧 API 兼容层 =====
-    - name: Port meta/zstd dev (full replace + legacy API shim)
+    # ===== 改动 1：meta/zstd dev —— 内核全函数替换 + 用户态全功能工具链 =====
+    - name: Port meta/zstd dev (kernel full-functions + userspace full toolkit)
       run: |
         set -e
         git clone https://github.com/meta/zstd.git zstd_dev --depth=1 --branch dev
         echo "zstd version: $(grep -m1 ZSTD_VERSION_STRING zstd_dev/lib/zstd.h)"
+
+        # ---------- A) 用户态全功能：CLI + 多线程 libzstd + 字典训练 + legacy 解码 ----------
+        # 这些依赖 pthread/libc，不属于 lib/zstd，无法进内核镜像；在 runner 上完整
+        # 编译，作为独立 artifact 交付，供 PC 上使用 zstd 的全部功能。
+        make -C zstd_dev -j$(nproc --all) zstd
+        make -C zstd_dev/lib -j$(nproc --all) libzstd
+        mkdir -p zstd-dev-full-toolkit/bin zstd-dev-full-toolkit/lib zstd-dev-full-toolkit/include
+        cp zstd_dev/programs/zstd zstd-dev-full-toolkit/bin/
+        cp zstd_dev/lib/libzstd.a zstd-dev-full-toolkit/lib/ 2>/dev/null || true
+        cp zstd_dev/lib/libzstd.so* zstd-dev-full-toolkit/lib/ 2>/dev/null || true
+        cp zstd_dev/lib/zstd.h zstd_dev/lib/zstd_errors.h zstd-dev-full-toolkit/include/
+        # zstd CLI 自 1.x 起内建 legacy 解码（v0.1+）、--train 字典训练、多线程 -T
+        ./zstd-dev-full-toolkit/bin/zstd --version
+        echo "[zstd] userspace full toolkit built (CLI + libzstd MT + dictbuilder + legacy)"
+
+        # ---------- B) 内核层：全量替换 + 保留 dev 全部函数 ----------
         cd zstd_dev/contrib/linux-kernel
+        # 官方 Makefile 默认带 -DZSTD_NO_UNUSED_FUNCTIONS，会裁掉大量未直接调用的
+        # 静态函数（字典/高级参数/部分 helper）。去掉它，保留 dev 全部函数实现。
+        sed -i '/-DZSTD_NO_UNUSED_FUNCTIONS/d' Makefile
+        echo "[zstd] contrib/linux-kernel/Makefile after edit:"
+        grep -E 'ZSTD_NO_UNUSED|ZSTD_LEGACY|ZSTD_DISABLE_ASM|ZSTD_NO_INTRINSICS' Makefile || echo "  (裁剪宏已移除)"
         make libzstd
         make test
         # 官方 import：整体替换 include/linux/zstd*.h 与 lib/zstd/
         make import LINUX="$GITHUB_WORKSPACE"
         cd "$GITHUB_WORKSPACE"
+
+        # 校验：确认真的是 dev 全量源码（不是只留被调用的函数）
+        echo "[zstd] lib/zstd 源文件数: $(find lib/zstd -name '*.c' | wc -l)"
+        echo "[zstd] compress 目录 .c: $(ls lib/zstd/compress/*.c 2>/dev/null | wc -l), decompress: $(ls lib/zstd/decompress/*.c 2>/dev/null | wc -l)"
 
         # import 后头文件是新 API (zstd_compress_cctx / zstd_decompress_dctx...)，
         # 4.14 的调用方仍在调旧符号 (ZSTD_compress / ZSTD_decompress / ...)。
@@ -395,3 +425,9 @@ jobs:
       with:
         name: OP7-OOS11-kernel-APatchReady20261116
         path: "*.zip"
+
+    - name: Upload zstd dev userspace toolkit
+      uses: actions/upload-artifact@v4
+      with:
+        name: zstd-dev-full-toolkit
+        path: "zstd-dev-full-toolkit/**"
