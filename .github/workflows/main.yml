@@ -1,34 +1,13 @@
 name: Build OnePlus-Sm8150-Kernel-OOS11
 # ============================================================================
-# 改造说明（务必先读）:
-#  1) zstd: 走 FULL 方案 —— 分两层交付 dev 的全部功能：
-#     [内核层] meta/zstd dev 全量替换 lib/zstd，去掉 ZSTD_NO_UNUSED_FUNCTIONS
-#     保留 dev 全部底层函数；linux_zstd.h 已暴露 37 个 API（单次/流式/字典/
-#     frame 解析/workspace/外部 sequence producer）——这就是内核态能承载的全部。
-#     dev 产出 5.16+ 新 API (zstd_cctx/zstd_dctx)。zram 的 zstd 后端（社区
-#     backport 的 backend_zstd.c，本机用模块切 zstd 即依赖它）用的正是新 API +
-#     workspace 模式，与 dev 版天然兼容，不需要 shim、不动态分配。legacy shim
-#     仅给仍调旧符号的调用方（squashfs/btrfs/crypto）兜底，其 allocator 用
-#     kvzalloc（内核版 ZSTD_malloc 恒 NULL，不能用空 customMem）。CI 会探测
-#     zram 后端实际用的 API 并写入日志。
-#     [用户态层] CLI、多线程 libzstd(zstdmt)、字典训练 --train、legacy 旧格式
-#     解码依赖 pthread/libc，不属于 lib/zstd，无法进内核 —— 在 runner 上完整
-#     编译成 zstd-dev-full-toolkit artifact，供 PC 上使用。
-#     注：legacy 旧格式解码进内核与 static dctx 硬冲突且主线明确拒绝，仅用户态提供。
-#  2) Re-Kernel: CONFIG_REKERNEL_NETWORK=y 打开 netfilter 网络事件钩子。
-#  3) ACTIME: CONFIG_ZRAM_TRACK_ENTRY_ACTIME 是 6.8 (commit a7a0350583ba) 才有的
-#     符号，4.14 内核里没有。本 workflow 自动 backport：注入 Kconfig 符号 +
-#     把 ac_time 相关的 #ifdef 从 CONFIG_ZRAM_MEMORY_TRACKING 改成新符号。
-#     前提是你的内核 zram 已经有 ac_time 基础设施（blu_spark 这类 backport 过
-#     writeback 的通常有）；若完全没有，脚本会明确报错并给出需 backport 的 commit。
-#  4) cgroup v2 freezer 原生集成：把上游 76f969e（5.x）backport 到 4.14，
-#     让 cgroup.freeze 原生出现在内核里（不依赖 APatch KPM）。改动写在独立脚本
-#     backport_cgroup_v2_freezer.py（须与 workflow 一起提交到仓库根目录），由
-#     workflow 调用。脚本含 CGRP_FREEZE/FROZEN、task->frozen、JOBCTL_TRAP_FREEZE、
-#     freezer_v2.c、cgroup.c 的 cgroup.freeze 控制文件与 fork/migrate/exit 计数、
-#     signal.c 的 do_freezer_trap。所有锚点已在 yangliang235/op7 真实源码验证。
-#     注意：这与你内核现有的 CONFIG_CGROUP_FREEZER（v1 freezer）并存，互不冲突。
-#  所有改动都在 CI 里跑，编译结果以 Actions 日志为准。
+# 改造说明（只集成两项功能，其余保持原样）:
+#  1) Re-Kernel 网络: CONFIG_REKERNEL_NETWORK=y 打开 rekernel.c 里的 netfilter
+#     LOCAL_IN 钩子（IPv4/IPv6 包事件上报），配套 CONFIG_NETFILTER=y。
+#  2) CONFIG_ZRAM_TRACK_ENTRY_ACTIME: 该符号 6.8 才引入，4.14 内核里没有。
+#     Backport 步骤注入 Kconfig 符号，并把 ac_time 相关的 #ifdef 从
+#     CONFIG_ZRAM_MEMORY_TRACKING 改成新符号，再强制开启。若内核 zram 连
+#     ac_time 基础设施都没有，脚本会明确报错并列出需 backport 的 commit。
+#  已移除（按你的要求不再移植）: zstd dev 全量替换、cgroup v2 freezer。
 # ============================================================================
 on:
   workflow_dispatch:
@@ -70,175 +49,11 @@ jobs:
         sudo apt install gcc-aarch64-linux-gnu -y
         sudo apt install gcc-arm-linux-gnueabi -y
         sudo apt install clang-14 lld-14 llvm-14 -y
-        sudo apt install binutils make python3 libssl-dev build-essential bc bison flex unzip ca-certificates xz-utils cpio device-tree-compiler git git-lfs zip openjdk-17-jre-headless -y
+        sudo apt install binutils make python3 libssl-dev build-essential bc bison flex unzip ca-certificates xz-utils cpio device-tree-compiler git git-lfs zip -y
         git clone https://github.com/snowwolf725/AnyKernel3 -b oneplus7 --depth=1
         rm -rf AnyKernel3/.git
 
-    # ===== 改动 1：meta/zstd dev —— 内核全函数替换 + 用户态全功能工具链 =====
-    - name: Port meta/zstd dev (kernel full-functions + userspace full toolkit)
-      run: |
-        set -e
-        git clone https://github.com/meta/zstd.git zstd_dev --depth=1 --branch dev
-        echo "zstd version: $(grep -m1 ZSTD_VERSION_STRING zstd_dev/lib/zstd.h)"
-
-        # ---------- A) 用户态全功能：CLI + 多线程 libzstd + 字典训练 + legacy 解码 ----------
-        # 这些依赖 pthread/libc，不属于 lib/zstd，无法进内核镜像；在 runner 上完整
-        # 编译，作为独立 artifact 交付，供 PC 上使用 zstd 的全部功能。
-        make -C zstd_dev -j$(nproc --all) zstd
-        make -C zstd_dev/lib -j$(nproc --all) libzstd
-        mkdir -p zstd-dev-full-toolkit/bin zstd-dev-full-toolkit/lib zstd-dev-full-toolkit/include
-        cp zstd_dev/programs/zstd zstd-dev-full-toolkit/bin/
-        cp zstd_dev/lib/libzstd.a zstd-dev-full-toolkit/lib/ 2>/dev/null || true
-        cp zstd_dev/lib/libzstd.so* zstd-dev-full-toolkit/lib/ 2>/dev/null || true
-        cp zstd_dev/lib/zstd.h zstd_dev/lib/zstd_errors.h zstd-dev-full-toolkit/include/
-        # zstd CLI 自 1.x 起内建 legacy 解码（v0.1+）、--train 字典训练、多线程 -T
-        ./zstd-dev-full-toolkit/bin/zstd --version
-        echo "[zstd] userspace full toolkit built (CLI + libzstd MT + dictbuilder + legacy)"
-
-        # ---------- B) 内核层：全量替换 + 保留 dev 全部函数 ----------
-        cd zstd_dev/contrib/linux-kernel
-        # 官方 Makefile 默认带 -DZSTD_NO_UNUSED_FUNCTIONS，会裁掉大量未直接调用的
-        # 静态函数（字典/高级参数/部分 helper）。去掉它，保留 dev 全部函数实现。
-        sed -i '/-DZSTD_NO_UNUSED_FUNCTIONS/d' Makefile
-        echo "[zstd] contrib/linux-kernel/Makefile after edit:"
-        grep -E 'ZSTD_NO_UNUSED|ZSTD_LEGACY|ZSTD_DISABLE_ASM|ZSTD_NO_INTRINSICS' Makefile || echo "  (裁剪宏已移除)"
-        make libzstd
-        make test
-        # 官方 import：整体替换 include/linux/zstd*.h 与 lib/zstd/
-        make import LINUX="$GITHUB_WORKSPACE"
-        cd "$GITHUB_WORKSPACE"
-
-        # 校验：确认真的是 dev 全量源码（不是只留被调用的函数）
-        echo "[zstd] lib/zstd 源文件数: $(find lib/zstd -name '*.c' | wc -l)"
-        echo "[zstd] compress 目录 .c: $(ls lib/zstd/compress/*.c 2>/dev/null | wc -l), decompress: $(ls lib/zstd/decompress/*.c 2>/dev/null | wc -l)"
-
-        # import 后头文件是新 API (zstd_cctx / zstd_compress_cctx ...)。
-        # 关键点：内核版 zstd_deps.h 把 ZSTD_malloc 硬编码成恒返回 NULL，
-        # 逼迫所有调用方用 workspace (zstd_init_cctx) 或自带 customMem。
-        # zram 的 zstd 后端（含社区 backport 的 backend_zstd.c）用的正是
-        # workspace 模式，与 dev 版天然兼容，不需要 shim、也不会动态分配。
-        # 下面这段 shim 只给仍调旧符号的调用方（squashfs/btrfs/crypto）兜底。
-        python3 - <<'PY'
-        p = "include/linux/zstd.h"
-        s = open(p).read()
-        if "ZSTD_LEGACY_SHIM" not in s:
-            shim = r'''
-        /* ===== ZSTD_LEGACY_SHIM: old ZSTD_* API on top of new kernel zstd API =====
-         * 只服务旧调用方；zram zstd 后端用新 API + workspace，不经过这里。 */
-        #include <linux/slab.h>
-        #include <linux/vmalloc.h>
-        #include <linux/sched.h>          /* preemptible() */
-        #include <linux/zstd_errors.h>
-
-        static inline unsigned int ZSTD_isError(size_t c) { return zstd_is_error(c); }
-        static inline const char *ZSTD_getErrorName(size_t c) { return zstd_get_error_name(c); }
-        static inline size_t ZSTD_compressBound(size_t n) { return zstd_compress_bound(n); }
-        static inline int ZSTD_minCLevel(void) { return zstd_min_clevel(); }
-        static inline int ZSTD_maxCLevel(void) { return zstd_max_clevel(); }
-        static inline int ZSTD_defaultCLevel(void) { return zstd_default_clevel(); }
-
-        /* 内核版 ZSTD_malloc 恒为 NULL，动态 context 必须自带 allocator。
-         * 仿主线 backend_zstd.c：不可抢占时用 GFP_ATOMIC，否则可 reclaim。 */
-        static inline void *zstd_shim_alloc(void *opaque, size_t size)
-        {
-            if (!preemptible())
-                return kvzalloc(size, GFP_ATOMIC);
-            return kvzalloc(size, __GFP_KSWAPD_RECLAIM | __GFP_NOWARN);
-        }
-        static inline void zstd_shim_free(void *opaque, void *address)
-        {
-            kvfree(address);
-        }
-
-        static inline zstd_cctx *ZSTD_createCCtx(void)
-        {
-            zstd_custom_mem m = {
-                .customAlloc = zstd_shim_alloc,
-                .customFree  = zstd_shim_free,
-                .opaque      = NULL,
-            };
-            return zstd_create_cctx_advanced(m);
-        }
-        static inline size_t ZSTD_freeCCtx(zstd_cctx *c) { return zstd_free_cctx(c); }
-        static inline size_t ZSTD_compressCCtx(zstd_cctx *c, void *dst, size_t dstCap,
-                const void *src, size_t srcSize, int level)
-        {
-            zstd_parameters p = zstd_get_params(level, srcSize);
-            return zstd_compress_cctx(c, dst, dstCap, src, srcSize, &p);
-        }
-        static inline size_t ZSTD_compress(void *dst, size_t dstCap,
-                const void *src, size_t srcSize, int level)
-        {
-            size_t ret;
-            zstd_cctx *c = ZSTD_createCCtx();
-            if (!c) return (size_t)-ZSTD_error_memory_allocation;
-            ret = ZSTD_compressCCtx(c, dst, dstCap, src, srcSize, level);
-            ZSTD_freeCCtx(c);
-            return ret;
-        }
-
-        static inline zstd_dctx *ZSTD_createDCtx(void)
-        {
-            zstd_custom_mem m = {
-                .customAlloc = zstd_shim_alloc,
-                .customFree  = zstd_shim_free,
-                .opaque      = NULL,
-            };
-            return zstd_create_dctx_advanced(m);
-        }
-        static inline size_t ZSTD_freeDCtx(zstd_dctx *d) { return zstd_free_dctx(d); }
-        static inline size_t ZSTD_decompressDCtx(zstd_dctx *d, void *dst, size_t dstCap,
-                const void *src, size_t srcSize)
-        {
-            return zstd_decompress_dctx(d, dst, dstCap, src, srcSize);
-        }
-        static inline size_t ZSTD_decompress(void *dst, size_t dstCap,
-                const void *src, size_t srcSize)
-        {
-            size_t ret;
-            zstd_dctx *d = ZSTD_createDCtx();
-            if (!d) return (size_t)-ZSTD_error_memory_allocation;
-            ret = zstd_decompress_dctx(d, dst, dstCap, src, srcSize);
-            ZSTD_freeDCtx(d);
-            return ret;
-        }
-        static inline unsigned long long ZSTD_getDecompressedSize(const void *src, size_t srcSize)
-        {
-            zstd_frame_header fh;
-            if (zstd_get_frame_header(&fh, src, srcSize)) return ZSTD_CONTENTSIZE_UNKNOWN;
-            return fh.frameContentSize;
-        }
-        /* ZSTD_LEGACY_SHIM end */
-        '''
-            i = s.rfind("#endif")
-            if i < 0: raise SystemExit("zstd.h: no #endif found")
-            s = s[:i] + shim + "\n" + s[i:]
-            open(p, "w").write(s)
-            print("[zstd] legacy API shim injected (with kvzalloc customMem)")
-        else:
-            print("[zstd] legacy API shim already present")
-        PY
-
-        # 探测 zram zstd 后端用的是哪套 API，直接写进 CI 日志
-        echo "===== [zstd] zram 后端 API 匹配探测 ====="
-        ZRAM_ZSTD_SRC=$(grep -rl --include='*.c' -E 'zstd_(init_cctx|compress_cctx)|ZSTD_(initCCtx|compressCCtx)' \
-            drivers/block/zram 2>/dev/null | head -5)
-        if [ -n "$ZRAM_ZSTD_SRC" ]; then
-            echo "[zstd] 找到 zram zstd 后端源码:"
-            echo "$ZRAM_ZSTD_SRC"
-            if grep -qE 'zstd_(init_cctx|compress_cctx|decompress_dctx)' $ZRAM_ZSTD_SRC 2>/dev/null; then
-                echo "[zstd] PASS: 后端用新 API (zstd_cctx) —— 与 dev 版原生兼容，workspace 模式，无动态分配风险。"
-            else
-                echo "[zstd] NOTE: 后端用旧 API (ZSTD_CCtx) —— 已由 legacy shim 兜底，allocator 为 kvzalloc。"
-            fi
-        else
-            echo "[zstd] 未在 drivers/block/zram 找到 zstd 后端源码（可能以模块形式在内核外提供）。"
-            echo "[zstd] 若你的 zram 模块用新 API zstd_cctx，则与 dev 版天然兼容。"
-        fi
-        echo "===== [zstd] 探测结束 ====="
-        echo "lib/zstd 替换为 meta/zstd dev 完成。"
-
-    # ===== 改动 2：backport CONFIG_ZRAM_TRACK_ENTRY_ACTIME 到 4.14 =====
+    # ===== 改动 1：backport CONFIG_ZRAM_TRACK_ENTRY_ACTIME 到 4.14 =====
     - name: Backport CONFIG_ZRAM_TRACK_ENTRY_ACTIME (6.8 -> 4.14)
       run: |
         python3 - <<'PY'
@@ -308,27 +123,8 @@ jobs:
         print("[ACTIME] backport OK")
         PY
 
-    # ===== 改动 4：backport cgroup v2 freezer（原生编进内核，不依赖 KPM） =====
-    #  上游 commit 76f969e（cgroup v2 freezer）在 5.x 引入，4.14 没有。
-    #  backport_cgroup_v2_freezer.py 把它的 9 个文件的改动适配到本内核：
-    #   - 新增 kernel/cgroup/freezer_v2.c（避开现有 v1 freezer.c）
-    #   - 注入 CGRP_FREEZE/FROZEN、task->frozen、JOBCTL_TRAP_FREEZE
-    #   - hook cgroup.c（cgroup.freeze 控制文件 + fork/migrate/exit 计数）
-    #   - hook signal.c（do_freezer_trap 冻结任务的核心机制）
-    #  所有锚点已在 yangliang235/op7 blu_spark-11 真实源码上验证命中。
-    - name: Backport cgroup v2 freezer (76f969e -> 4.14, native in-kernel)
-      run: |
-        set -e
-        if [ ! -f backport_cgroup_v2_freezer.py ]; then
-          echo "❌ 缺少 backport_cgroup_v2_freezer.py"
-          echo "请把该脚本放到内核仓库根目录（与 .github/workflows/main.yml 所在的仓库根）"
-          exit 1
-        fi
-        python3 backport_cgroup_v2_freezer.py
-        echo "✅ cgroup v2 freezer backport 已应用到内核源码"
-
-    # ===== 改动 3：Re-Kernel 网络 + zram ACTIME + 原有配置 =====
-    - name: Integrate NoMount, Re-Kernel (network on), zram ACTIME & Configure Kernel
+    # ===== 改动 2：Re-Kernel 网络 + 原有配置 =====
+    - name: Integrate NoMount, Re-Kernel (network on) & Configure Kernel
       run: |
         # ---------- 1. 原生集成 NoMount ----------
         curl https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/master/kernel/setup.sh | bash
@@ -373,7 +169,7 @@ jobs:
           echo "CONFIG_PID_NS=y" >> "$CONFIG_FILE"
           echo "CONFIG_NET_NS=y" >> "$CONFIG_FILE"
 
-          # Re-Kernel 网络：官方脚本写 n，这里强制改 y
+          # Re-Kernel 网络：官方脚本默认 n，这里强制改 y
           sed -i 's/^#\?CONFIG_REKERNEL_NETWORK=.*/CONFIG_REKERNEL_NETWORK=y/' "$CONFIG_FILE" || true
           if ! grep -q '^CONFIG_REKERNEL_NETWORK=y' "$CONFIG_FILE"; then
             echo "CONFIG_REKERNEL_NETWORK=y" >> "$CONFIG_FILE"
@@ -382,7 +178,7 @@ jobs:
           echo "CONFIG_NETFILTER=y" >> "$CONFIG_FILE"
           echo "CONFIG_NETFILTER_ADVANCED=y" >> "$CONFIG_FILE"
 
-          # ACTIME：符号已在上一背 backport 注入，这里强制开启（不再回退 MEMORY_TRACKING）
+          # ACTIME：符号已在上一背 backport 注入，这里强制开启（不回退 MEMORY_TRACKING）
           echo "CONFIG_ZRAM_TRACK_ENTRY_ACTIME=y" >> "$CONFIG_FILE"
         fi
 
@@ -394,7 +190,7 @@ jobs:
           '### AnyKernel setup' \
           '# begin properties' \
           "properties() { '" \
-          'kernel.string=APatch Ready Kernel (zstd-dev + ReKernel-Net + ZRAM-ACTIME)' \
+          'kernel.string=APatch Ready Kernel (ReKernel-Net + ZRAM-ACTIME)' \
           'do.devicecheck=1' \
           'do.modules=0' \
           'do.systemless=1' \
@@ -491,47 +287,13 @@ jobs:
         echo ""
         echo "🔍 zram_drv.c writeback_limit: $(grep -c 'writeback_limit' drivers/block/zram/zram_drv.c 2>/dev/null || echo 0) 处"
 
-        # --- cgroup v2 freezer backport 校验（原生编进内核） ---
-        echo ""
-        echo "🔍 检查 cgroup v2 freezer backport:"
-        if grep -q '"cgroup.freeze"' kernel/cgroup/cgroup.c && \
-           grep -q 'JOBCTL_TRAP_FREEZE' include/linux/sched/jobctl.h && \
-           [ -f kernel/cgroup/freezer_v2.c ]; then
-          echo "✅ cgroup v2 freezer 源码已注入 (cgroup.freeze + TRAP_FREEZE + freezer_v2.c)"
-        else
-          echo "❌ cgroup v2 freezer backport 不完整，请检查 backport 步骤日志"
-          exit 1
-        fi
-        if grep -q '^CONFIG_CGROUPS=y' out/.config; then
-          echo "✅ CONFIG_CGROUPS=y 已启用（freezer 依赖）"
-        else
-          echo "❌ CONFIG_CGROUPS 未启用，cgroup v2 freezer 无法工作"
-          exit 1
-        fi
-
         make $KERNEL_CMDLINE CC="ccache clang-14" -j$(nproc --all)
-
-        # 编译后确认 freezer 符号真的进了 vmlinux
-        echo ""
-        echo "🔍 检查 vmlinux 中的 freezer 符号:"
-        if ls out/vmlinux >/dev/null 2>&1 && \
-           aarch64-linux-gnu-nm out/vmlinux 2>/dev/null | grep -q ' cgroup_freeze$'; then
-          echo "✅ cgroup_freeze 符号已编入 vmlinux"
-        else
-          echo "⚠️ 未能在 out/vmlinux 确认 cgroup_freeze 符号（vmlinux 可能未生成或符号为静态），以源码注入校验为准"
-        fi
         cp out/arch/arm64/boot/Image AnyKernel3/
         cd AnyKernel3
-        zip -r9 "../OP7-OOS11-kernel-APatchReady20261216.zip" * -x README.md
+        zip -r9 "../OP7-OOS11-kernel-APatchReady20261116.zip" * -x README.md
         cd ..
     - name: Upload Kernel Zip
       uses: actions/upload-artifact@v4
       with:
-        name: OP7-OOS11-kernel-APatchReady20261216
+        name: OP7-OOS11-kernel-APatchReady20261116
         path: "*.zip"
-
-    - name: Upload zstd dev userspace toolkit
-      uses: actions/upload-artifact@v4
-      with:
-        name: zstd-dev-full-toolkit
-        path: "zstd-dev-full-toolkit/**"
