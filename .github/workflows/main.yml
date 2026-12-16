@@ -1,10 +1,13 @@
 name: Build OnePlus-Sm8150-Kernel-OOS11
 # ============================================================================
-# 改造说明（只集成一项功能，其余保持原样）:
+# 改造说明（集成两项功能，其余保持原样）:
 #  1) Re-Kernel 网络: CONFIG_REKERNEL_NETWORK=y 打开 rekernel.c 里的 netfilter
 #     LOCAL_IN 钩子（IPv4/IPv6 包事件上报），配套 CONFIG_NETFILTER=y。
-#  已移除（按你的要求不再移植）: zstd dev 全量替换、cgroup v2 freezer、
-#     CONFIG_ZRAM_TRACK_ENTRY_ACTIME（内核不开启该功能，zram 保持原样）。
+#  2) CONFIG_ZRAM_TRACK_ENTRY_ACTIME: 该符号 6.8 才引入，4.14 内核里没有。
+#     Backport 步骤注入 Kconfig 符号，并把 ac_time 相关的 #ifdef 从
+#     CONFIG_ZRAM_MEMORY_TRACKING 改成新符号，再强制开启。若内核 zram 连
+#     ac_time 基础设施都没有，脚本会明确报错并列出需 backport 的 commit。
+#  已移除（按你的要求不再移植）: zstd dev 全量替换、cgroup v2 freezer。
 #  兼容修复: Re-Kernel 的 rekernel.h 引用了 JOBCTL_TRAP_FREEZE（cgroup v2 freezer
 #  的 bit 23），4.14 内核无此宏，signal.c 会报 "use of undeclared identifier"。
 #  本 workflow 单独补该宏定义（bit 23 在本内核空闲），让 Re-Kernel 编译通过。
@@ -25,6 +28,18 @@ name: Build OnePlus-Sm8150-Kernel-OOS11
 #   d) 链接期 duplicate symbol: cfg —— rekernel.c 的全局 `struct
 #      netlink_kernel_cfg cfg` 与内核 vl53L1 驱动的全局 cfg 同名，ld.lld
 #      链接 vmlinux 报重复定义。改为 static + 专属名 rekernel_cfg。
+#   e) 开机进高通红蓝字（crashdump）：实拍 panic 文本为
+#      "Aiee, killing interrupt handler!"（kernel/exit.c 的 do_exit 在
+#      in_interrupt() 为真时触发）。根因：Re-Kernel 网络 hook 跑在 softirq
+#      原子上下文，而 start_rekernel 是懒加载——首次网络包触发时才做
+#      netlink_kernel_create(GFP_KERNEL) / proc_mkdir(mutex) /
+#      nf_register_net_hooks(mutex)，在原子上下文睡眠 -> panic。
+#      修复(E)：late_initcall 在进程上下文开机早期完成初始化，hook 生效时
+#               netlink_unit 已非 0，回调里 start_rekernel 直接 return；
+#               netfilter 只注册 init_net，避免多 netns 链表损坏。
+#      修复(F)：start_rekernel 加 in_interrupt() 守卫——原子上下文绝不做懒
+#               初始化；sendMessage 加 !netlink_socket 守卫——未就绪时丢弃，
+#               避免 NULL 解引用。两道硬保护确保 softirq 里不睡眠、不解引用空指针。
 # ============================================================================
 on:
   workflow_dispatch:
@@ -70,7 +85,73 @@ jobs:
         git clone https://github.com/snowwolf725/AnyKernel3 -b oneplus7 --depth=1
         rm -rf AnyKernel3/.git
 
-    # ===== 改动 1：Re-Kernel 网络 + 原有配置 =====
+    # ===== 改动 1：backport CONFIG_ZRAM_TRACK_ENTRY_ACTIME 到 4.14 =====
+    - name: Backport CONFIG_ZRAM_TRACK_ENTRY_ACTIME (6.8 -> 4.14)
+      run: |
+        python3 - <<'PY'
+        import os, re
+        kc = "drivers/block/zram/Kconfig"
+        dv = "drivers/block/zram/zram_drv.c"
+        hdrs = [p for p in ("drivers/block/zram/zram.h", "drivers/block/zram/zram_drv.h")
+                if os.path.exists(p)]
+        if not os.path.exists(kc):
+            raise SystemExit("FATAL: 找不到 drivers/block/zram/Kconfig")
+        kcs = open(kc).read()
+        dvs = open(dv).read() if os.path.exists(dv) else ""
+        hs = {p: open(p).read() for p in hdrs}
+        # 前提：内核 zram 必须已有 ac_time 基础设施（4.18 起 MEMORY_TRACKING 提供）
+        if not any("ac_time" in v for v in hs.values()) and "ac_time" not in dvs:
+            raise SystemExit(
+                "FATAL: 内核 zram 无 ac_time 基础设施，需要手动 backport 上游 commit 链:\n"
+                "  c0265342 zram: introduce zram memory tracking (4.18)\n"
+                "  a939888e zram: support idle/huge page writeback (5.0)\n"
+                "  a7a03505 zram: split memory-tracking and ac-time tracking (6.8)")
+        # 1) 注入 Kconfig 符号（若缺）
+        if "config ZRAM_TRACK_ENTRY_ACTIME" not in kcs:
+            blk = ('config ZRAM_TRACK_ENTRY_ACTIME\n'
+                   '  bool "Track access time of zram entries"\n'
+                   '  depends on ZRAM\n'
+                   '  help\n'
+                   '   With this feature zram tracks access time of every stored\n'
+                   '   entry (page), which can be used for a more fine grained IDLE\n'
+                   '   pages writeback.\n\n')
+            if "config ZRAM_MEMORY_TRACKING" in kcs:
+                kcs = kcs.replace("config ZRAM_MEMORY_TRACKING", blk + "config ZRAM_MEMORY_TRACKING", 1)
+            else:
+                kcs = kcs.rstrip() + "\n\n" + blk
+            open(kc, "w").write(kcs)
+            print("[ACTIME] Kconfig symbol injected")
+        # 2) 把 ac_time 相关的守护从 MEMORY_TRACKING 改成 TRACK_ENTRY_ACTIME
+        #    (等价 upstream a7a0350583ba；只改紧邻 ac_time / age_sec 的位置)
+        def rename(s):
+            s = re.sub(r'(#ifdef )CONFIG_ZRAM_MEMORY_TRACKING(\s*\n[^\n]*ac_time)',
+                       r'\1CONFIG_ZRAM_TRACK_ENTRY_ACTIME\2', s)
+            s = re.sub(r'IS_ENABLED\(CONFIG_ZRAM_MEMORY_TRACKING\)(\s*&&[^\n]*age_sec)',
+                       r'IS_ENABLED(CONFIG_ZRAM_TRACK_ENTRY_ACTIME)\1', s)
+            return s
+        changed = False
+        for p in list(hs) + [dv]:
+            if not os.path.exists(p):
+                continue
+            old = open(p).read()
+            new = rename(old)
+            if new != old:
+                open(p, "w").write(new)
+                changed = True
+                print("[ACTIME] renamed guard in", p)
+        # 3) 校验：符号存在且至少 2 个文件引用新符号
+        assert "config ZRAM_TRACK_ENTRY_ACTIME" in open(kc).read(), "Kconfig symbol missing after inject"
+        refs = sum("CONFIG_ZRAM_TRACK_ENTRY_ACTIME" in open(p).read()
+                   for p in list(hs) + [dv] if os.path.exists(p))
+        print("[ACTIME] files referencing CONFIG_ZRAM_TRACK_ENTRY_ACTIME:", refs)
+        if refs < 2:
+            raise SystemExit(
+                "FATAL: 守护替换未命中，请按你的 zram 源码手动套用 upstream a7a0350583ba "
+                "(把 ac_time 字段/访问点/idle_store 的 CONFIG_ZRAM_MEMORY_TRACKING 改成 CONFIG_ZRAM_TRACK_ENTRY_ACTIME)")
+        print("[ACTIME] backport OK")
+        PY
+
+    # ===== 改动 2：Re-Kernel 网络 + 原有配置 =====
     - name: Integrate NoMount, Re-Kernel (network on) & Configure Kernel
       run: |
         # ---------- 1. 原生集成 NoMount ----------
@@ -136,6 +217,8 @@ jobs:
           echo "CONFIG_REKERNEL=y" >> "$CONFIG_FILE"
           echo "CONFIG_NETFILTER=y" >> "$CONFIG_FILE"
           echo "CONFIG_NETFILTER_ADVANCED=y" >> "$CONFIG_FILE"
+          # ACTIME：符号已在上一背 backport 注入，这里强制开启（不回退 MEMORY_TRACKING）
+          echo "CONFIG_ZRAM_TRACK_ENTRY_ACTIME=y" >> "$CONFIG_FILE"
         fi
 
         # ---------- 4. AnyKernel3 anykernel.sh ----------
@@ -146,7 +229,7 @@ jobs:
           '### AnyKernel setup' \
           '# begin properties' \
           "properties() { '" \
-          'kernel.string=APatch Ready Kernel (ReKernel-Net)' \
+          'kernel.string=APatch Ready Kernel (ReKernel-Net + ZRAM-ACTIME)' \
           'do.devicecheck=1' \
           'do.modules=0' \
           'do.systemless=1' \
@@ -180,7 +263,7 @@ jobs:
           > AnyKernel3/anykernel.sh
 
     # ===== 改动 2：4.14 上 Re-Kernel patches.sh 的编译/链接兼容修复 =====
-    - name: Fix Re-Kernel build on kernel 4.14 (TF_UPDATE_TXN / SIGNAL / jobctl.h / cfg)
+    - name: Fix Re-Kernel build on kernel 4.14 (TF_UPDATE_TXN / SIGNAL / jobctl.h / cfg / boot-init / irq-guard)
       run: |
         python3 - <<'PY'
         import re, os, sys
@@ -296,6 +379,93 @@ jobs:
         if "static struct netlink_kernel_cfg rekernel_cfg" not in src or re.search(r'&cfg\b', src):
             die("rekernel.c cfg 改名校验失败")
         print("[4.14-fix] cfg 撞名修复校验通过")
+
+        # ---- E) 开机卡高通红蓝字（kernel panic / crashdump）----
+        #   rekernel_report() 里是 lazy init：首次调用才 start_rekernel()，
+        #   里面 netlink_kernel_create(GFP_KERNEL) / proc_mkdir(持 mutex) /
+        #   nf_register_net_hooks(持 mutex) 都会睡眠。网络 hook 回调跑在
+        #   softirq 原子上下文，一旦它成为首次触发点 -> "BUG: scheduling
+        #   while atomic" -> panic -> 红蓝字。
+        #   修法①：late_initcall 在进程上下文提前完成初始化，hook 生效时
+        #          netlink_unit 已非 0，回调里的 start_rekernel 直接 return。
+        #   修法②：hook 只注册 init_net（4.14 上把同一静态 ops 数组注册到
+        #          多个 netns 会互相覆盖链表指针，易链表损坏 panic），并
+        #          初始化 rc，避免 for_each_net 空循环时读栈垃圾。
+        s = open(rk_c).read()
+        if 'for_each_net(net)' in s:
+            pat = r'int\s+register_netfilter\(void\)\s*\{.*?\n\}'
+            repl = (
+                'int register_netfilter(void) {\n'
+                '\tint rc;\n'
+                '\trc = nf_register_net_hooks(&init_net, rekernel_nf_ops, ARRAY_SIZE(rekernel_nf_ops));\n'
+                '\tif (rc) {\n'
+                '\t\tpr_err("register netfilter hooks failed, rc=%d\\n", rc);\n'
+                '\t\treturn -1;\n'
+                '\t}\n'
+                '\treturn LINE_SUCCESS;\n'
+                '}'
+            )
+            # 用 lambda 作替换：避免 re.sub 把 repl 里的 \n 二次解释成真实换行
+            # （否则写出的 C 代码 pr_err("...") 字符串会被换行截断，编译失败）
+            s2, n = re.subn(pat, lambda m: repl, s, count=1, flags=re.S)
+            if n != 1:
+                die("rekernel.c register_netfilter 替换失败")
+            s = s2
+            print("[4.14-fix] rekernel.c: netfilter 只注册 init_net（避免多 netns 链表损坏）")
+        if 'rekernel_boot_init' not in s:
+            s = s.rstrip() + (
+                '\n\n/* [4.14-fix] 进程上下文提前初始化，避免 softirq 里 lazy init 睡眠 */\n'
+                'static int __init rekernel_boot_init(void)\n'
+                '{\n'
+                '\treturn start_rekernel();\n'
+                '}\n'
+                'late_initcall(rekernel_boot_init);\n'
+            )
+            print("[4.14-fix] rekernel.c: late_initcall(rekernel_boot_init) 已注入")
+        open(rk_c, "w").write(s)
+        boot = open(rk_c).read()
+        if 'late_initcall(rekernel_boot_init)' not in boot:
+            die("rekernel.c boot-init 注入失败")
+        if 'for_each_net(net)' in boot:
+            die("rekernel.c 仍有多 netns hook 注册")
+        print("[4.14-fix] 开机 panic 修复校验通过")
+
+        # ---- F) 针对实拍 panic "Aiee, killing interrupt handler!" 的两道硬保护 ----
+        #   E 段已把初始化挪到 late_initcall 进程上下文；F 段再兜底：
+        #   万一 softirq 仍先于初始化触发，也绝不在原子上下文睡眠/解引用空 socket。
+        s = open(rk_c).read()
+        # F0: 确保 in_interrupt() 声明可用（4.14 在 linux/hardirq.h）
+        if '#include <linux/hardirq.h>' not in s:
+            if '#include "rekernel.h"' in s:
+                s = s.replace('#include "rekernel.h"',
+                              '#include "rekernel.h"\n#include <linux/hardirq.h> /* [4.14-fix] in_interrupt() */', 1)
+            else:
+                s = '#include <linux/hardirq.h> /* [4.14-fix] in_interrupt() */\n' + s
+        # F1: start_rekernel() 在 netlink_unit 快捷返回之后插入 in_interrupt 守卫
+        if '[4.14-fix] irq-atomic guard' not in s:
+            m = re.search(r'(static\s+int\s+start_rekernel\(void\)\s*\{\s*\n\s*if\s*\(netlink_unit\)\s*\n\s*return\s+0;)', s)
+            if not m:
+                die("找不到 start_rekernel 的 netlink_unit 快捷返回，无法加原子守卫")
+            g1 = ('\n\t/* [4.14-fix] irq-atomic guard: 原子上下文绝不做懒初始化 */\n'
+                  '\tif (in_interrupt())\n'
+                  '\t\treturn -LINE_ERROR;')
+            s = s[:m.end(1)] + g1 + s[m.end(1):]
+            print("[4.14-fix] start_rekernel: 已加 in_interrupt 原子守卫")
+        # F2: sendMessage() 开头加 netlink_socket NULL 守卫
+        if '[4.14-fix] socket guard' not in s:
+            m = re.search(r'(static\s+int\s+sendMessage\(char\*\s+packet_buffer,\s*uint16_t\s+len\)\s*\{)', s)
+            if not m:
+                die("找不到 sendMessage 定义，无法加 socket 守卫")
+            g2 = ('\n\t/* [4.14-fix] socket guard: 未就绪时丢弃，避免 softirq 里 NULL 解引用 */\n'
+                  '\tif (!netlink_socket)\n'
+                  '\t\treturn -LINE_ERROR;')
+            s = s[:m.end(1)] + g2 + s[m.end(1):]
+            print("[4.14-fix] sendMessage: 已加 !netlink_socket 守卫")
+        open(rk_c, "w").write(s)
+        guard = open(rk_c).read()
+        if '[4.14-fix] irq-atomic guard' not in guard or '[4.14-fix] socket guard' not in guard:
+            die("原子上下文硬保护校验失败")
+        print("[4.14-fix] 原子上下文硬保护校验通过")
         PY
 
     - name: Build Kernel & Package Zip
@@ -316,6 +486,7 @@ jobs:
         echo "🔧 注入关键配置到 out/.config（防止 fragment / olddefconfig 覆盖）..."
         echo "CONFIG_ZRAM=y" >> out/.config
         echo "CONFIG_ZRAM_WRITEBACK=y" >> out/.config
+        echo "CONFIG_ZRAM_TRACK_ENTRY_ACTIME=y" >> out/.config
         echo "CONFIG_BLK_DEV_LOOP_MIN_COUNT=128" >> out/.config
         echo "CONFIG_REKERNEL=y" >> out/.config
         echo "CONFIG_REKERNEL_NETWORK=y" >> out/.config
@@ -323,7 +494,7 @@ jobs:
         make $KERNEL_CMDLINE olddefconfig CC="ccache clang-14"
         echo ""
         echo "🔍 检查 out/.config 关键项:"
-        grep -E "^CONFIG_ZRAM=|^CONFIG_ZRAM_WRITEBACK=|^CONFIG_ZSMALLOC=|^CONFIG_BLK_DEV_LOOP|^CONFIG_REKERNEL|^CONFIG_NETFILTER=" out/.config || echo "(未匹配到)"
+        grep -E "^CONFIG_ZRAM=|^CONFIG_ZRAM_WRITEBACK=|^CONFIG_ZRAM_TRACK_ENTRY_ACTIME=|^CONFIG_ZSMALLOC=|^CONFIG_BLK_DEV_LOOP|^CONFIG_REKERNEL|^CONFIG_NETFILTER=" out/.config || echo "(未匹配到)"
         if ! grep -q "^CONFIG_ZRAM_WRITEBACK=y" out/.config; then
           echo "⚠️ CONFIG_ZRAM_WRITEBACK 未生效，强制恢复..."
           echo "CONFIG_ZRAM=y" >> out/.config
@@ -336,6 +507,13 @@ jobs:
         else
           echo "❌ CONFIG_ZRAM_WRITEBACK 无法启用:"
           sed -n '/config ZRAM_WRITEBACK/,/^$/p' drivers/block/zram/Kconfig || true
+          exit 1
+        fi
+        if grep -q "^CONFIG_ZRAM_TRACK_ENTRY_ACTIME=y" out/.config; then
+          echo "✅ CONFIG_ZRAM_TRACK_ENTRY_ACTIME=y 生效"
+        else
+          echo "❌ CONFIG_ZRAM_TRACK_ENTRY_ACTIME 被 olddefconfig 丢弃，Kconfig:"
+          sed -n '/config ZRAM_TRACK_ENTRY_ACTIME/,/^$/p' drivers/block/zram/Kconfig || true
           exit 1
         fi
         if grep -q "^CONFIG_REKERNEL_NETWORK=y" out/.config; then
@@ -357,10 +535,10 @@ jobs:
         make $KERNEL_CMDLINE CC="ccache clang-14" -j$(nproc --all)
         cp out/arch/arm64/boot/Image AnyKernel3/
         cd AnyKernel3
-        zip -r9 "../OP7-OOS11-kernel-APatchReady20261116.zip" * -x README.md
+        zip -r9 "../OP7-OOS11-kernel-APatchReady20261216.zip" * -x README.md
         cd ..
     - name: Upload Kernel Zip
       uses: actions/upload-artifact@v4
       with:
-        name: OP7-OOS11-kernel-APatchReady20261116
+        name: OP7-OOS11-kernel-APatchReady20261216
         path: "*.zip"
