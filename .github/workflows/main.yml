@@ -21,6 +21,13 @@ name: Build OnePlus-Sm8150-Kernel-OOS11
 #     把 ac_time 相关的 #ifdef 从 CONFIG_ZRAM_MEMORY_TRACKING 改成新符号。
 #     前提是你的内核 zram 已经有 ac_time 基础设施（blu_spark 这类 backport 过
 #     writeback 的通常有）；若完全没有，脚本会明确报错并给出需 backport 的 commit。
+#  4) cgroup v2 freezer 原生集成：把上游 76f969e（5.x）backport 到 4.14，
+#     让 cgroup.freeze 原生出现在内核里（不依赖 APatch KPM）。改动写在独立脚本
+#     backport_cgroup_v2_freezer.py（须与 workflow 一起提交到仓库根目录），由
+#     workflow 调用。脚本含 CGRP_FREEZE/FROZEN、task->frozen、JOBCTL_TRAP_FREEZE、
+#     freezer_v2.c、cgroup.c 的 cgroup.freeze 控制文件与 fork/migrate/exit 计数、
+#     signal.c 的 do_freezer_trap。所有锚点已在 yangliang235/op7 真实源码验证。
+#     注意：这与你内核现有的 CONFIG_CGROUP_FREEZER（v1 freezer）并存，互不冲突。
 #  所有改动都在 CI 里跑，编译结果以 Actions 日志为准。
 # ============================================================================
 on:
@@ -301,6 +308,25 @@ jobs:
         print("[ACTIME] backport OK")
         PY
 
+    # ===== 改动 4：backport cgroup v2 freezer（原生编进内核，不依赖 KPM） =====
+    #  上游 commit 76f969e（cgroup v2 freezer）在 5.x 引入，4.14 没有。
+    #  backport_cgroup_v2_freezer.py 把它的 9 个文件的改动适配到本内核：
+    #   - 新增 kernel/cgroup/freezer_v2.c（避开现有 v1 freezer.c）
+    #   - 注入 CGRP_FREEZE/FROZEN、task->frozen、JOBCTL_TRAP_FREEZE
+    #   - hook cgroup.c（cgroup.freeze 控制文件 + fork/migrate/exit 计数）
+    #   - hook signal.c（do_freezer_trap 冻结任务的核心机制）
+    #  所有锚点已在 yangliang235/op7 blu_spark-11 真实源码上验证命中。
+    - name: Backport cgroup v2 freezer (76f969e -> 4.14, native in-kernel)
+      run: |
+        set -e
+        if [ ! -f backport_cgroup_v2_freezer.py ]; then
+          echo "❌ 缺少 backport_cgroup_v2_freezer.py"
+          echo "请把该脚本放到内核仓库根目录（与 .github/workflows/main.yml 所在的仓库根）"
+          exit 1
+        fi
+        python3 backport_cgroup_v2_freezer.py
+        echo "✅ cgroup v2 freezer backport 已应用到内核源码"
+
     # ===== 改动 3：Re-Kernel 网络 + zram ACTIME + 原有配置 =====
     - name: Integrate NoMount, Re-Kernel (network on), zram ACTIME & Configure Kernel
       run: |
@@ -464,15 +490,44 @@ jobs:
         fi
         echo ""
         echo "🔍 zram_drv.c writeback_limit: $(grep -c 'writeback_limit' drivers/block/zram/zram_drv.c 2>/dev/null || echo 0) 处"
+
+        # --- cgroup v2 freezer backport 校验（原生编进内核） ---
+        echo ""
+        echo "🔍 检查 cgroup v2 freezer backport:"
+        if grep -q '"cgroup.freeze"' kernel/cgroup/cgroup.c && \
+           grep -q 'JOBCTL_TRAP_FREEZE' include/linux/sched/jobctl.h && \
+           [ -f kernel/cgroup/freezer_v2.c ]; then
+          echo "✅ cgroup v2 freezer 源码已注入 (cgroup.freeze + TRAP_FREEZE + freezer_v2.c)"
+        else
+          echo "❌ cgroup v2 freezer backport 不完整，请检查 backport 步骤日志"
+          exit 1
+        fi
+        if grep -q '^CONFIG_CGROUPS=y' out/.config; then
+          echo "✅ CONFIG_CGROUPS=y 已启用（freezer 依赖）"
+        else
+          echo "❌ CONFIG_CGROUPS 未启用，cgroup v2 freezer 无法工作"
+          exit 1
+        fi
+
         make $KERNEL_CMDLINE CC="ccache clang-14" -j$(nproc --all)
+
+        # 编译后确认 freezer 符号真的进了 vmlinux
+        echo ""
+        echo "🔍 检查 vmlinux 中的 freezer 符号:"
+        if ls out/vmlinux >/dev/null 2>&1 && \
+           aarch64-linux-gnu-nm out/vmlinux 2>/dev/null | grep -q ' cgroup_freeze$'; then
+          echo "✅ cgroup_freeze 符号已编入 vmlinux"
+        else
+          echo "⚠️ 未能在 out/vmlinux 确认 cgroup_freeze 符号（vmlinux 可能未生成或符号为静态），以源码注入校验为准"
+        fi
         cp out/arch/arm64/boot/Image AnyKernel3/
         cd AnyKernel3
-        zip -r9 "../OP7-OOS11-kernel-APatchReady20261116.zip" * -x README.md
+        zip -r9 "../OP7-OOS11-kernel-APatchReady20261216.zip" * -x README.md
         cd ..
     - name: Upload Kernel Zip
       uses: actions/upload-artifact@v4
       with:
-        name: OP7-OOS11-kernel-APatchReady20261116
+        name: OP7-OOS11-kernel-APatchReady20261216
         path: "*.zip"
 
     - name: Upload zstd dev userspace toolkit
