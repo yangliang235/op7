@@ -5,8 +5,12 @@ name: Build OnePlus-Sm8150-Kernel-OOS11
 #     [内核层] meta/zstd dev 全量替换 lib/zstd，去掉 ZSTD_NO_UNUSED_FUNCTIONS
 #     保留 dev 全部底层函数；linux_zstd.h 已暴露 37 个 API（单次/流式/字典/
 #     frame 解析/workspace/外部 sequence producer）——这就是内核态能承载的全部。
-#     dev 产出 5.16+ 新 API (zstd_cctx/zstd_dctx)，4.14 调用方用旧符号，故注入
-#     legacy shim（单次/流式/CCtx/DCtx/helper 全覆盖）。
+#     dev 产出 5.16+ 新 API (zstd_cctx/zstd_dctx)。zram 的 zstd 后端（社区
+#     backport 的 backend_zstd.c，本机用模块切 zstd 即依赖它）用的正是新 API +
+#     workspace 模式，与 dev 版天然兼容，不需要 shim、不动态分配。legacy shim
+#     仅给仍调旧符号的调用方（squashfs/btrfs/crypto）兜底，其 allocator 用
+#     kvzalloc（内核版 ZSTD_malloc 恒 NULL，不能用空 customMem）。CI 会探测
+#     zram 后端实际用的 API 并写入日志。
 #     [用户态层] CLI、多线程 libzstd(zstdmt)、字典训练 --train、legacy 旧格式
 #     解码依赖 pthread/libc，不属于 lib/zstd，无法进内核 —— 在 runner 上完整
 #     编译成 zstd-dev-full-toolkit artifact，供 PC 上使用。
@@ -101,16 +105,22 @@ jobs:
         echo "[zstd] lib/zstd 源文件数: $(find lib/zstd -name '*.c' | wc -l)"
         echo "[zstd] compress 目录 .c: $(ls lib/zstd/compress/*.c 2>/dev/null | wc -l), decompress: $(ls lib/zstd/decompress/*.c 2>/dev/null | wc -l)"
 
-        # import 后头文件是新 API (zstd_compress_cctx / zstd_decompress_dctx...)，
-        # 4.14 的调用方仍在调旧符号 (ZSTD_compress / ZSTD_decompress / ...)。
-        # 把 legacy shim 插到 include/linux/zstd.h 最后一个 #endif 之前（include guard 内）。
+        # import 后头文件是新 API (zstd_cctx / zstd_compress_cctx ...)。
+        # 关键点：内核版 zstd_deps.h 把 ZSTD_malloc 硬编码成恒返回 NULL，
+        # 逼迫所有调用方用 workspace (zstd_init_cctx) 或自带 customMem。
+        # zram 的 zstd 后端（含社区 backport 的 backend_zstd.c）用的正是
+        # workspace 模式，与 dev 版天然兼容，不需要 shim、也不会动态分配。
+        # 下面这段 shim 只给仍调旧符号的调用方（squashfs/btrfs/crypto）兜底。
         python3 - <<'PY'
         p = "include/linux/zstd.h"
         s = open(p).read()
         if "ZSTD_LEGACY_SHIM" not in s:
             shim = r'''
-        /* ===== ZSTD_LEGACY_SHIM: old ZSTD_* API on top of new kernel zstd API ===== */
+        /* ===== ZSTD_LEGACY_SHIM: old ZSTD_* API on top of new kernel zstd API =====
+         * 只服务旧调用方；zram zstd 后端用新 API + workspace，不经过这里。 */
         #include <linux/slab.h>
+        #include <linux/vmalloc.h>
+        #include <linux/sched.h>          /* preemptible() */
         #include <linux/zstd_errors.h>
 
         static inline unsigned int ZSTD_isError(size_t c) { return zstd_is_error(c); }
@@ -120,9 +130,26 @@ jobs:
         static inline int ZSTD_maxCLevel(void) { return zstd_max_clevel(); }
         static inline int ZSTD_defaultCLevel(void) { return zstd_default_clevel(); }
 
+        /* 内核版 ZSTD_malloc 恒为 NULL，动态 context 必须自带 allocator。
+         * 仿主线 backend_zstd.c：不可抢占时用 GFP_ATOMIC，否则可 reclaim。 */
+        static inline void *zstd_shim_alloc(void *opaque, size_t size)
+        {
+            if (!preemptible())
+                return kvzalloc(size, GFP_ATOMIC);
+            return kvzalloc(size, __GFP_KSWAPD_RECLAIM | __GFP_NOWARN);
+        }
+        static inline void zstd_shim_free(void *opaque, void *address)
+        {
+            kvfree(address);
+        }
+
         static inline zstd_cctx *ZSTD_createCCtx(void)
         {
-            zstd_custom_mem m = {0};
+            zstd_custom_mem m = {
+                .customAlloc = zstd_shim_alloc,
+                .customFree  = zstd_shim_free,
+                .opaque      = NULL,
+            };
             return zstd_create_cctx_advanced(m);
         }
         static inline size_t ZSTD_freeCCtx(zstd_cctx *c) { return zstd_free_cctx(c); }
@@ -145,7 +172,11 @@ jobs:
 
         static inline zstd_dctx *ZSTD_createDCtx(void)
         {
-            zstd_custom_mem m = {0};
+            zstd_custom_mem m = {
+                .customAlloc = zstd_shim_alloc,
+                .customFree  = zstd_shim_free,
+                .opaque      = NULL,
+            };
             return zstd_create_dctx_advanced(m);
         }
         static inline size_t ZSTD_freeDCtx(zstd_dctx *d) { return zstd_free_dctx(d); }
@@ -176,10 +207,28 @@ jobs:
             if i < 0: raise SystemExit("zstd.h: no #endif found")
             s = s[:i] + shim + "\n" + s[i:]
             open(p, "w").write(s)
-            print("[zstd] legacy API shim injected")
+            print("[zstd] legacy API shim injected (with kvzalloc customMem)")
         else:
             print("[zstd] legacy API shim already present")
         PY
+
+        # 探测 zram zstd 后端用的是哪套 API，直接写进 CI 日志
+        echo "===== [zstd] zram 后端 API 匹配探测 ====="
+        ZRAM_ZSTD_SRC=$(grep -rl --include='*.c' -E 'zstd_(init_cctx|compress_cctx)|ZSTD_(initCCtx|compressCCtx)' \
+            drivers/block/zram 2>/dev/null | head -5)
+        if [ -n "$ZRAM_ZSTD_SRC" ]; then
+            echo "[zstd] 找到 zram zstd 后端源码:"
+            echo "$ZRAM_ZSTD_SRC"
+            if grep -qE 'zstd_(init_cctx|compress_cctx|decompress_dctx)' $ZRAM_ZSTD_SRC 2>/dev/null; then
+                echo "[zstd] PASS: 后端用新 API (zstd_cctx) —— 与 dev 版原生兼容，workspace 模式，无动态分配风险。"
+            else
+                echo "[zstd] NOTE: 后端用旧 API (ZSTD_CCtx) —— 已由 legacy shim 兜底，allocator 为 kvzalloc。"
+            fi
+        else
+            echo "[zstd] 未在 drivers/block/zram 找到 zstd 后端源码（可能以模块形式在内核外提供）。"
+            echo "[zstd] 若你的 zram 模块用新 API zstd_cctx，则与 dev 版天然兼容。"
+        fi
+        echo "===== [zstd] 探测结束 ====="
         echo "lib/zstd 替换为 meta/zstd dev 完成。"
 
     # ===== 改动 2：backport CONFIG_ZRAM_TRACK_ENTRY_ACTIME 到 4.14 =====
