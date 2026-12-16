@@ -21,6 +21,10 @@ name: Build OnePlus-Sm8150-Kernel-OOS11
 #      enum message_type 的 SIGNAL 撞名，binder.c 同时 include 两个头文件 ->
 #      "redefinition of enumerator"。把 rekernel 侧枚举子改名 RK_SIGNAL
 #      （rekernel.h / rekernel.c / signal.c 三处同步，数值不变，行为不变）。
+#   c) patches.sh 第一步会 cp -rp 原始 rekernel/* 覆盖 drivers/rekernel，
+#      抹掉第 6 步注入的 #include <linux/sched/jobctl.h>，导致 rekernel.c
+#      编译时看不到 JOBCTL_TRAP_FREEZE 宏。本步骤（在 patches.sh 之后跑）
+#      幂等补回该 include。
 # ============================================================================
 on:
   workflow_dispatch:
@@ -248,8 +252,8 @@ jobs:
           '## end boot install' \
           > AnyKernel3/anykernel.sh
 
-    # ===== 改动 2b：4.14 上 Re-Kernel patches.sh 的两处编译兼容修复 =====
-    - name: Fix Re-Kernel build on kernel 4.14 (TF_UPDATE_TXN & SIGNAL)
+    # ===== 改动 2b：4.14 上 Re-Kernel patches.sh 的编译兼容修复 =====
+    - name: Fix Re-Kernel build on kernel 4.14 (TF_UPDATE_TXN / SIGNAL / jobctl.h)
       run: |
         python3 - <<'PY'
         import re, os, sys
@@ -297,21 +301,21 @@ jobs:
         s, n = re.subn(r'(enum report_type\s*\{)([^}]*?)(\bSIGNAL\b)',
                        lambda mm: mm.group(1) + mm.group(2) + "RK_SIGNAL",
                        s, count=1, flags=re.S)
-        if n != 1:
+        if n != 1 and "RK_SIGNAL" not in s:
             die("rekernel.h enum report_type 中未找到 SIGNAL")
         open(rh, "w").write(s)
-        print("[4.14-fix] rekernel.h: SIGNAL -> RK_SIGNAL")
+        print("[4.14-fix] rekernel.h: SIGNAL -> RK_SIGNAL (n=%d)" % n)
 
         s = open(rc).read()
         s, n = re.subn(r'\bcase SIGNAL\b', 'case RK_SIGNAL', s)
-        if n < 1:
+        if n < 1 and "case RK_SIGNAL" not in s:
             die("rekernel.c 中未找到 case SIGNAL:")
         open(rc, "w").write(s)
         print("[4.14-fix] rekernel.c: case SIGNAL -> case RK_SIGNAL (%d)" % n)
 
         s = open(sc).read()
         s, n = re.subn(r'rekernel_report\(SIGNAL\b', 'rekernel_report(RK_SIGNAL', s)
-        if n < 1:
+        if n < 1 and "rekernel_report(RK_SIGNAL" not in s:
             die("signal.c 中未找到 rekernel_report(SIGNAL, ...)")
         open(sc, "w").write(s)
         print("[4.14-fix] signal.c: rekernel_report(SIGNAL -> RK_SIGNAL (%d)" % n)
@@ -322,6 +326,25 @@ jobs:
         assert "case RK_SIGNAL" in open(rc).read()
         assert "rekernel_report(RK_SIGNAL" in open(sc).read()
         print("[4.14-fix] SIGNAL 撞名修复校验通过")
+
+        # ---- C) rekernel.h 缺 #include <linux/sched/jobctl.h> ----
+        #         patches.sh 第一步 cp -rp 原始 rekernel/* 覆盖了第 6 步注入的
+        #         include；rekernel.c 单独 include rekernel.h 时看不到
+        #         JOBCTL_TRAP_FREEZE（signal.c 因 patches.sh 自己注入了
+        #         jobctl.h include 才没报）。宏已在第 6 步补入 jobctl.h，这里
+        #         幂等补回 include，放在 #define __REKERNEL_H 之后。
+        s = open(rh).read()
+        if "sched/jobctl.h" not in s:
+            s2 = re.sub(r'(#define\s+__REKERNEL_H\s*\n)',
+                        r'\1#include <linux/sched/jobctl.h>\n', s, count=1)
+            if s2 == s:  # 没匹配到 guard，兜底放文件头
+                s2 = "#include <linux/sched/jobctl.h>\n" + s
+            open(rh, "w").write(s2)
+            print("[4.14-fix] rekernel.h: 补回 #include <linux/sched/jobctl.h>")
+        else:
+            print("[4.14-fix] rekernel.h 已含 jobctl.h include，跳过")
+        if "sched/jobctl.h" not in open(rh).read():
+            die("rekernel.h jobctl.h include 注入失败")
         PY
 
     - name: Build Kernel & Package Zip
@@ -391,10 +414,10 @@ jobs:
         make $KERNEL_CMDLINE CC="ccache clang-14" -j$(nproc --all)
         cp out/arch/arm64/boot/Image AnyKernel3/
         cd AnyKernel3
-        zip -r9 "../OP7-OOS11-kernel-APatchReady20261116.zip" * -x README.md
+        zip -r9 "../OP7-OOS11-kernel-APatchReady20261216.zip" * -x README.md
         cd ..
     - name: Upload Kernel Zip
       uses: actions/upload-artifact@v4
       with:
-        name: OP7-OOS11-kernel-APatchReady20261116
+        name: OP7-OOS11-kernel-APatchReady20261216
         path: "*.zip"
