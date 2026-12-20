@@ -171,15 +171,24 @@ jobs:
             die("execprog.c/h 缺失")
 
         # 2) init/Makefile: 追加 obj-$(CONFIG_EXECPROG) += execprog.o（幂等）
+        #    关键: 不能按精确空格数匹配锚点。OOS10 树写 "obj-y   := ..."(3空格)，
+        #    OOS11 树写 "obj-y := ..."(1空格)。用正则找 obj-y/main.o 行，找不到
+        #    再退到任意 obj-y 行，最后兜底追加到文件末尾（Makefile 行序无关）。
         mk = "init/Makefile"
         s = rd(mk)
-        if "execprog.o" not in s:
-            anchor = "obj-y   := main.o version.o mounts.o"
-            if anchor not in s:
-                die("init/Makefile 找不到锚点: " + anchor)
-            s = s.replace(anchor, anchor + "\nobj-$(CONFIG_EXECPROG) += execprog.o", 1)
+        hook = "obj-$(CONFIG_EXECPROG) += execprog.o"
+        if hook not in s:
+            m = re.search(r'^obj-y[ \t]*[:+][=][^\n]*\bmain\.o\b[^\n]*$', s, re.M)
+            if not m:
+                m = re.search(r'^obj-y[^\n]*$', s, re.M)
+            if m:
+                s = s[:m.end()] + "\n" + hook + s[m.end():]
+                how = "after obj-y line"
+            else:
+                s = s.rstrip("\n") + "\n" + hook + "\n"
+                how = "appended at EOF"
             wr(mk, s)
-            print("[f2fs-port] init/Makefile: execprog.o wired")
+            print("[f2fs-port] init/Makefile: execprog.o wired (%s)" % how)
         else:
             print("[f2fs-port] init/Makefile: execprog.o already present")
 
@@ -187,33 +196,40 @@ jobs:
         kc = "init/Kconfig"
         s = rd(kc)
         if "config EXECPROG" not in s:
+            # 关键: EXECPROG_WAIT_FOR 的默认值必须是 "/dev/socket/property_service"。
+            # execprog.c 里是 while (kern_path(WAIT_FOR, LOOKUP_FOLLOW, &path)) msleep(10);
+            # 若默认为空串，kern_path("") 永远失败 -> worker 无限等待 -> 内嵌脚本永不执行
+            # -> 能编过但 f2fs 仍卡 rev。这里照抄 OOS10 原版 Kconfig 的默认值。
             blk = (
                 "\nconfig EXECPROG\n"
-                "\tbool \"Inject userspace binary from kernel\"\n"
-                "\tdefault n\n"
+                "\tbool \"Inject a binary to the userspace and execute\"\n"
                 "\thelp\n"
-                "\t  Inject a binary from the kernel's __init section into userspace\n"
+                "\t  Inject a binary from the kernel's __init section to userspace\n"
                 "\t  and execute it with call_usermodehelper (arter97 mechanism).\n"
+                "\nif EXECPROG\n"
                 "\nconfig EXECPROG_DST\n"
-                "\tstring \"Userspace path for the injected binary\"\n"
+                "\tstring \"Userspace destination path for the binary to be extracted\"\n"
                 "\tdefault \"/dev/execprog\"\n"
-                "\tdepends on EXECPROG\n"
                 "\nconfig EXECPROG_WAIT_FOR\n"
-                "\tstring \"Wait for this path before executing\"\n"
-                "\tdefault \"\"\n"
-                "\tdepends on EXECPROG\n"
+                "\tstring \"Wait for this file on the userspace before execution\"\n"
+                "\tdefault \"/dev/socket/property_service\"\n"
+                "\nendif # EXECPROG\n"
             )
             wr(kc, s.rstrip("\n") + "\n" + blk)
             print("[f2fs-port] init/Kconfig: EXECPROG symbols injected")
         else:
             print("[f2fs-port] init/Kconfig: EXECPROG already present")
 
-        # 4) 校验：两文件存在 + Makefile/Kconfig 挂接齐全
+        # 4) 校验：两文件存在 + Makefile/Kconfig 挂接齐全 + WAIT_FOR 非空
         v = rd("init/Makefile")
-        assert "obj-$(CONFIG_EXECPROG) += execprog.o" in v, "Makefile hook missing"
-        assert "config EXECPROG" in rd("init/Kconfig"), "Kconfig hook missing"
+        assert v.count(hook) == 1, "Makefile hook count != 1 (got %d)" % v.count(hook)
+        kcv = rd("init/Kconfig")
+        assert "config EXECPROG" in kcv, "Kconfig hook missing"
+        mw = re.search(r'config EXECPROG_WAIT_FOR.*?default\s+"([^"]*)"', kcv, re.S)
+        if not mw or not mw.group(1):
+            die("EXECPROG_WAIT_FOR 默认值为空: execprog.c 的 kern_path(\"\") 会无限等待，内嵌脚本永不执行")
         assert os.path.getsize("init/execprog.h") > 100000, "execprog.h too small (expected ~241KB)"
-        print("[f2fs-port] OK: execprog.c/h present, Makefile+Kconfig hooked")
+        print("[f2fs-port] OK: execprog.c/h present, Makefile+Kconfig hooked, WAIT_FOR=%s" % mw.group(1))
         PY
 
     # ===== 改动 2：Re-Kernel 网络 + 原有配置 =====
@@ -629,10 +645,10 @@ jobs:
         make $KERNEL_CMDLINE CC="ccache clang-14" -j$(nproc --all)
         cp out/arch/arm64/boot/Image AnyKernel3/
         cd AnyKernel3
-        zip -r9 "../OP7-OOS11-kernel-APatchReady20261216.zip" * -x README.md
+        zip -r9 "../OP7-OOS11-kernel-APatchReady20261221.zip" * -x README.md
         cd ..
     - name: Upload Kernel Zip
       uses: actions/upload-artifact@v4
       with:
-        name: OP7-OOS11-kernel-APatchReady20261216
+        name: OP7-OOS11-kernel-APatchReady20261221
         path: "*.zip"
