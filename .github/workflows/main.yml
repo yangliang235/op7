@@ -1,25 +1,45 @@
 name: Build OnePlus-Sm8150-Kernel-OOS11
-
 # ============================================================================
-# 改造说明（在用户原 OOS11 workflow 基础上，仅移植 f2fs 开机方案）:
-#  1) f2fs 开机方案（移植自 OOS10 GCC11 workflow，已真机验证）:
-#     f2fs /data 开机的唯一有效机制是 arter97 的 execprog：内核把内嵌的
-#     post_boot.sh（f2fs magic 检测 + fstab bind-mount）写到 /dev/execprog，
-#     property_service 起来时由内核执行。OOS10 那棵树 (yangliang235/
-#     android_kernel_oneplus_sm8150_) 自带 init/execprog.c + 241KB 的
-#     init/execprog.h，blu_spark_defconfig 缺 CONFIG_EXECPROG 三行所以失效。
-#
-#     本 OOS11 树 (yangliang235/op7, blu_spark-11) 的 init/ 目录里没有这两个
-#     文件（已用 GitHub API 确认），所以本 workflow 新增一个移植步骤:
-#       - 从 OOS10 树下载 init/execprog.c 和 init/execprog.h 到本树
-#       - 在 init/Makefile 追加 obj-$(CONFIG_EXECPROG) += execprog.o
-#       - 在 init/Kconfig 追加 config EXECPROG / EXECPROG_DST / EXECPROG_WAIT_FOR
-#       - 在 defconfig 和 out/.config 打开这三个符号 + F2FS 驱动符号
-#     幂等：重复运行不重复注入。
-#
-#  2) 未改动: NoMount / Re-Kernel（含 4.14 patches.sh 全套修复）/ ZRAM-ACTIME
-#     backport / zstd 移除 / cgroup v2 freezer 移除 / clang-14 编译 / 打包，
-#     全部保持用户原样。
+# 改造说明（集成两项功能，其余保持原样）:
+#  1) Re-Kernel 网络: CONFIG_REKERNEL_NETWORK=y 打开 rekernel.c 里的 netfilter
+#     LOCAL_IN 钩子（IPv4/IPv6 包事件上报），配套 CONFIG_NETFILTER=y。
+#  2) CONFIG_ZRAM_TRACK_ENTRY_ACTIME: 该符号 6.8 才引入，4.14 内核里没有。
+#     Backport 步骤注入 Kconfig 符号，并把 ac_time 相关的 #ifdef 从
+#     CONFIG_ZRAM_MEMORY_TRACKING 改成新符号，再强制开启。若内核 zram 连
+#     ac_time 基础设施都没有，脚本会明确报错并列出需 backport 的 commit。
+#  已移除（按你的要求不再移植）: zstd dev 全量替换、cgroup v2 freezer。
+#  兼容修复: Re-Kernel 的 rekernel.h 引用了 JOBCTL_TRAP_FREEZE（cgroup v2 freezer
+#  的 bit 23），4.14 内核无此宏，signal.c 会报 "use of undeclared identifier"。
+#  本 workflow 单独补该宏定义（bit 23 在本内核空闲），让 Re-Kernel 编译通过。
+#  不实现 v2 freezer 的 trap 逻辑: Re-Kernel 的冻结检测退化为走 cgroup_freezing()
+#  （v1 freezer），不影响网络上报/ binder 等主功能。
+#  兼容修复 2（4.14 binder 对齐 patches.sh）:
+#   a) patches.sh 注入 binder.c 的代码用到 TF_UPDATE_TXN（上游 5.17 commit
+#      9864bb4 才引入），4.14 的 include/uapi/linux/android/binder.h 的
+#      enum transaction_flags 没有它 -> 补 TF_UPDATE_TXN = 0x40。
+#   b) rekernel.h 的 enum report_type 里 SIGNAL 与 oneplus/op_freezer.h 的
+#      enum message_type 的 SIGNAL 撞名，binder.c 同时 include 两个头文件 ->
+#      "redefinition of enumerator"。把 rekernel 侧枚举子改名 RK_SIGNAL
+#      （rekernel.h / rekernel.c / signal.c 三处同步，数值不变，行为不变）。
+#   c) patches.sh 第一步会 cp -rp 原始 rekernel/* 覆盖 drivers/rekernel，
+#      抹掉集成步骤注入的 #include <linux/sched/jobctl.h>，导致 rekernel.c
+#      编译时看不到 JOBCTL_TRAP_FREEZE 宏。本步骤（在 patches.sh 之后跑）
+#      幂等补回该 include。
+#   d) 链接期 duplicate symbol: cfg —— rekernel.c 的全局 `struct
+#      netlink_kernel_cfg cfg` 与内核 vl53L1 驱动的全局 cfg 同名，ld.lld
+#      链接 vmlinux 报重复定义。改为 static + 专属名 rekernel_cfg。
+#   e) 开机进高通红蓝字（crashdump）：实拍 panic 文本为
+#      "Aiee, killing interrupt handler!"（kernel/exit.c 的 do_exit 在
+#      in_interrupt() 为真时触发）。根因：Re-Kernel 网络 hook 跑在 softirq
+#      原子上下文，而 start_rekernel 是懒加载——首次网络包触发时才做
+#      netlink_kernel_create(GFP_KERNEL) / proc_mkdir(mutex) /
+#      nf_register_net_hooks(mutex)，在原子上下文睡眠 -> panic。
+#      修复(E)：late_initcall 在进程上下文开机早期完成初始化，hook 生效时
+#               netlink_unit 已非 0，回调里 start_rekernel 直接 return；
+#               netfilter 只注册 init_net，避免多 netns 链表损坏。
+#      修复(F)：start_rekernel 加 in_interrupt() 守卫——原子上下文绝不做懒
+#               初始化；sendMessage 加 !netlink_socket 守卫——未就绪时丢弃，
+#               避免 NULL 解引用。两道硬保护确保 softirq 里不睡眠、不解引用空指针。
 # ============================================================================
 on:
   workflow_dispatch:
@@ -64,7 +84,6 @@ jobs:
         sudo apt install binutils make python3 libssl-dev build-essential bc bison flex unzip ca-certificates xz-utils cpio device-tree-compiler git git-lfs zip -y
         git clone https://github.com/snowwolf725/AnyKernel3 -b oneplus7 --depth=1
         rm -rf AnyKernel3/.git
-
     # ===== 改动 1：backport CONFIG_ZRAM_TRACK_ENTRY_ACTIME 到 4.14 =====
     - name: Backport CONFIG_ZRAM_TRACK_ENTRY_ACTIME (6.8 -> 4.14)
       run: |
@@ -130,114 +149,11 @@ jobs:
                 "(把 ac_time 字段/访问点/idle_store 的 CONFIG_ZRAM_MEMORY_TRACKING 改成 CONFIG_ZRAM_TRACK_ENTRY_ACTIME)")
         print("[ACTIME] backport OK")
         PY
-
-    # ===== 新增：移植 OOS10 的 f2fs 开机方案（execprog 机制）到本树 =====
-    - name: Port OOS10 f2fs boot fix (execprog mechanism) into this tree
-      run: |
-        python3 - <<'PY'
-        # OOS10 真机验证: f2fs /data 能开机的唯一有效机制是 arter97 execprog.
-        # 本 OOS11 树 init/ 没有 execprog.c/h，需从 OOS10 树下载并挂接 Kconfig/Makefile.
-        import os, re, sys, urllib.request
-        def die(msg):
-            sys.exit("[f2fs-port] FAIL: " + msg)
-        def rd(p):
-            with open(p, "r", newline="") as f:
-                return f.read()
-        def wr(p, s):
-            with open(p, "w", newline="") as f:
-                f.write(s)
-
-        BASE = "https://raw.githubusercontent.com/yangliang235/android_kernel_oneplus_sm8150_/master/init/"
-        FILES = {
-            "init/execprog.c": BASE + "execprog.c",
-            "init/execprog.h": BASE + "execprog.h",
-        }
-        # 1) 下载 execprog.c/h（若本树已带则跳过下载，不覆盖）
-        for path, url in FILES.items():
-            if os.path.exists(path) and os.path.getsize(path) > 0:
-                print("[f2fs-port] %s already exists (%d bytes), keeping" % (path, os.path.getsize(path)))
-                continue
-            try:
-                with urllib.request.urlopen(url, timeout=60) as r:
-                    data = r.read()
-            except Exception as e:
-                die("下载 %s 失败: %s" % (url, e))
-            if len(data) < 1000:
-                die("%s 下载内容过小 (%d bytes)，疑似 404" % (path, len(data)))
-            with open(path, "wb") as f:
-                f.write(data)
-            print("[f2fs-port] downloaded %s (%d bytes)" % (path, len(data)))
-        if not os.path.exists("init/execprog.c") or not os.path.exists("init/execprog.h"):
-            die("execprog.c/h 缺失")
-
-        # 2) init/Makefile: 追加 obj-$(CONFIG_EXECPROG) += execprog.o（幂等）
-        #    关键: 不能按精确空格数匹配锚点。OOS10 树写 "obj-y   := ..."(3空格)，
-        #    OOS11 树写 "obj-y := ..."(1空格)。用正则找 obj-y/main.o 行，找不到
-        #    再退到任意 obj-y 行，最后兜底追加到文件末尾（Makefile 行序无关）。
-        mk = "init/Makefile"
-        s = rd(mk)
-        hook = "obj-$(CONFIG_EXECPROG) += execprog.o"
-        if hook not in s:
-            m = re.search(r'^obj-y[ \t]*[:+][=][^\n]*\bmain\.o\b[^\n]*$', s, re.M)
-            if not m:
-                m = re.search(r'^obj-y[^\n]*$', s, re.M)
-            if m:
-                s = s[:m.end()] + "\n" + hook + s[m.end():]
-                how = "after obj-y line"
-            else:
-                s = s.rstrip("\n") + "\n" + hook + "\n"
-                how = "appended at EOF"
-            wr(mk, s)
-            print("[f2fs-port] init/Makefile: execprog.o wired (%s)" % how)
-        else:
-            print("[f2fs-port] init/Makefile: execprog.o already present")
-
-        # 3) init/Kconfig: 追加 EXECPROG 三个符号（幂等）
-        kc = "init/Kconfig"
-        s = rd(kc)
-        if "config EXECPROG" not in s:
-            # 关键: EXECPROG_WAIT_FOR 的默认值必须是 "/dev/socket/property_service"。
-            # execprog.c 里是 while (kern_path(WAIT_FOR, LOOKUP_FOLLOW, &path)) msleep(10);
-            # 若默认为空串，kern_path("") 永远失败 -> worker 无限等待 -> 内嵌脚本永不执行
-            # -> 能编过但 f2fs 仍卡 rev。这里照抄 OOS10 原版 Kconfig 的默认值。
-            blk = (
-                "\nconfig EXECPROG\n"
-                "\tbool \"Inject a binary to the userspace and execute\"\n"
-                "\thelp\n"
-                "\t  Inject a binary from the kernel's __init section to userspace\n"
-                "\t  and execute it with call_usermodehelper (arter97 mechanism).\n"
-                "\nif EXECPROG\n"
-                "\nconfig EXECPROG_DST\n"
-                "\tstring \"Userspace destination path for the binary to be extracted\"\n"
-                "\tdefault \"/dev/execprog\"\n"
-                "\nconfig EXECPROG_WAIT_FOR\n"
-                "\tstring \"Wait for this file on the userspace before execution\"\n"
-                "\tdefault \"/dev/socket/property_service\"\n"
-                "\nendif # EXECPROG\n"
-            )
-            wr(kc, s.rstrip("\n") + "\n" + blk)
-            print("[f2fs-port] init/Kconfig: EXECPROG symbols injected")
-        else:
-            print("[f2fs-port] init/Kconfig: EXECPROG already present")
-
-        # 4) 校验：两文件存在 + Makefile/Kconfig 挂接齐全 + WAIT_FOR 非空
-        v = rd("init/Makefile")
-        assert v.count(hook) == 1, "Makefile hook count != 1 (got %d)" % v.count(hook)
-        kcv = rd("init/Kconfig")
-        assert "config EXECPROG" in kcv, "Kconfig hook missing"
-        mw = re.search(r'config EXECPROG_WAIT_FOR.*?default\s+"([^"]*)"', kcv, re.S)
-        if not mw or not mw.group(1):
-            die("EXECPROG_WAIT_FOR 默认值为空: execprog.c 的 kern_path(\"\") 会无限等待，内嵌脚本永不执行")
-        assert os.path.getsize("init/execprog.h") > 100000, "execprog.h too small (expected ~241KB)"
-        print("[f2fs-port] OK: execprog.c/h present, Makefile+Kconfig hooked, WAIT_FOR=%s" % mw.group(1))
-        PY
-
     # ===== 改动 2：Re-Kernel 网络 + 原有配置 =====
     - name: Integrate NoMount, Re-Kernel (network on) & Configure Kernel
       run: |
         # ---------- 1. 原生集成 NoMount ----------
         curl https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/master/kernel/setup.sh | bash
-
         # ---------- 2. 原生集成 Re-Kernel（含网络功能）----------
         git clone https://github.com/Sakion-Team/Re-Kernel.git rekernel_tmp --depth=1
         if [ -d "rekernel_tmp/Integrate/rekernel" ]; then
@@ -258,7 +174,6 @@ jobs:
         grep -q 'rekernel/Kconfig' drivers/Kconfig || sed -i '/endmenu/i\source "drivers/rekernel/Kconfig"' drivers/Kconfig
         grep -q 'obj-$(CONFIG_REKERNEL)' drivers/Makefile || echo 'obj-$(CONFIG_REKERNEL) += rekernel/' >> drivers/Makefile
         rm -rf rekernel_tmp
-
         # ---------- 2b. 补 JOBCTL_TRAP_FREEZE 宏（Re-Kernel rekernel.h 依赖）----------
         # rekernel.h 的 jobctl_frozen() 用 task->jobctl & JOBCTL_TRAP_FREEZE (bit 23)。
         # 该宏由 cgroup v2 freezer 引入，4.14 内核没有 → signal.c 报 undeclared。
@@ -270,7 +185,6 @@ jobs:
           echo "[ReKernel] JOBCTL_TRAP_FREEZE (bit 23) 已补入 $JOBCTL_H"
         fi
         grep -q 'JOBCTL_TRAP_FREEZE' "$JOBCTL_H" || { echo "❌ 无法注入 JOBCTL_TRAP_FREEZE"; exit 1; }
-
         # ---------- 3. 追加内核配置开关 ----------
         CONFIG_FILE="arch/arm64/configs/$KERNEL_DEFCONFIG"
         if [ -f "$CONFIG_FILE" ]; then
@@ -278,7 +192,6 @@ jobs:
           echo "CONFIG_KALLSYMS_ALL=y" >> "$CONFIG_FILE"
           echo "CONFIG_ZRAM=y" >> "$CONFIG_FILE"
           echo "CONFIG_ZRAM_WRITEBACK=y" >> "$CONFIG_FILE"
-          echo "CONFIG_ZRAM_TRACK_ENTRY_ACTIME=y" >> "$CONFIG_FILE"
           echo "CONFIG_BLK_DEV_LOOP_MIN_COUNT=128" >> "$CONFIG_FILE"
           echo "CONFIG_NOMOUNT=y" >> "$CONFIG_FILE"
           echo "CONFIG_OVERLAY_FS=y" >> "$CONFIG_FILE"
@@ -290,7 +203,6 @@ jobs:
           echo "CONFIG_USER_NS=y" >> "$CONFIG_FILE"
           echo "CONFIG_PID_NS=y" >> "$CONFIG_FILE"
           echo "CONFIG_NET_NS=y" >> "$CONFIG_FILE"
-
           # Re-Kernel 网络：官方脚本默认 n，这里强制改 y
           sed -i 's/^#\?CONFIG_REKERNEL_NETWORK=.*/CONFIG_REKERNEL_NETWORK=y/' "$CONFIG_FILE" || true
           if ! grep -q '^CONFIG_REKERNEL_NETWORK=y' "$CONFIG_FILE"; then
@@ -301,20 +213,7 @@ jobs:
           echo "CONFIG_NETFILTER_ADVANCED=y" >> "$CONFIG_FILE"
           # ACTIME：符号已在上一背 backport 注入，这里强制开启（不回退 MEMORY_TRACKING）
           echo "CONFIG_ZRAM_TRACK_ENTRY_ACTIME=y" >> "$CONFIG_FILE"
-
-          # ---------- 3b. f2fs 开机：F2FS 驱动 + execprog 三开关 ----------
-          echo "# ---- f2fs boot (execprog) ----" >> "$CONFIG_FILE"
-          echo "CONFIG_F2FS_FS=y" >> "$CONFIG_FILE"
-          echo "CONFIG_F2FS_FS_XATTR=y" >> "$CONFIG_FILE"
-          echo "CONFIG_F2FS_FS_POSIX_ACL=y" >> "$CONFIG_FILE"
-          echo "CONFIG_F2FS_FS_SECURITY=y" >> "$CONFIG_FILE"
-          echo "CONFIG_F2FS_FS_ENCRYPTION=y" >> "$CONFIG_FILE"
-          echo "CONFIG_EXECPROG=y" >> "$CONFIG_FILE"
-          echo 'CONFIG_EXECPROG_DST="/dev/execprog"' >> "$CONFIG_FILE"
-          echo 'CONFIG_EXECPROG_WAIT_FOR="/dev/socket/property_service"' >> "$CONFIG_FILE"
-          echo "[f2fs] F2FS + EXECPROG config appended to $CONFIG_FILE"
         fi
-
         # ---------- 4. AnyKernel3 anykernel.sh ----------
         printf '%s\n' \
           '### AnyKernel3 Ramdisk Mod Script' \
@@ -323,7 +222,7 @@ jobs:
           '### AnyKernel setup' \
           '# begin properties' \
           "properties() { '" \
-          'kernel.string=APatch Ready Kernel (ReKernel-Net + ZRAM-ACTIME + F2FS)' \
+          'kernel.string=APatch Ready Kernel (ReKernel-Net + ZRAM-ACTIME)' \
           'do.devicecheck=1' \
           'do.modules=0' \
           'do.systemless=1' \
@@ -355,17 +254,14 @@ jobs:
           'flash_boot;' \
           '## end boot install' \
           > AnyKernel3/anykernel.sh
-
-    # ===== 改动 3：4.14 上 Re-Kernel patches.sh 的编译/链接兼容修复 =====
+    # ===== 改动 2：4.14 上 Re-Kernel patches.sh 的编译/链接兼容修复 =====
     - name: Fix Re-Kernel build on kernel 4.14 (TF_UPDATE_TXN / SIGNAL / jobctl.h / cfg / boot-init / irq-guard)
       run: |
         python3 - <<'PY'
         import re, os, sys
-
         def die(msg):
             print("❌ " + msg)
             sys.exit(1)
-
         # ---- A) TF_UPDATE_TXN：上游 5.17 (commit 9864bb4) 才引入，4.14 的
         #         uapi binder.h 的 enum transaction_flags 里没有它，而
         #         patches.sh 注入 binder.c 的代码用到了 -> 补 0x40（本内核空闲）。
@@ -391,7 +287,6 @@ jobs:
             print("[4.14-fix] TF_UPDATE_TXN 已存在，跳过")
         if "TF_UPDATE_TXN" not in open(bh).read():
             die("TF_UPDATE_TXN 注入校验失败")
-
         # ---- B) SIGNAL 枚举撞名：rekernel.h 的 enum report_type 与
         #         oneplus/op_freezer.h 的 enum message_type 都有枚举子 SIGNAL；
         #         binder.c 同时 include 两者 -> redefinition of enumerator。
@@ -400,7 +295,6 @@ jobs:
         for p in (rh, rc, sc):
             if not os.path.exists(p):
                 die("找不到 " + p)
-
         s = open(rh).read()
         s, n = re.subn(r'(enum report_type\s*\{)([^}]*?)(\bSIGNAL\b)',
                        lambda mm: mm.group(1) + mm.group(2) + "RK_SIGNAL",
@@ -409,28 +303,24 @@ jobs:
             die("rekernel.h enum report_type 中未找到 SIGNAL")
         open(rh, "w").write(s)
         print("[4.14-fix] rekernel.h: SIGNAL -> RK_SIGNAL (n=%d)" % n)
-
         s = open(rc).read()
         s, n = re.subn(r'\bcase SIGNAL\b', 'case RK_SIGNAL', s)
         if n < 1 and "case RK_SIGNAL" not in s:
             die("rekernel.c 中未找到 case SIGNAL:")
         open(rc, "w").write(s)
         print("[4.14-fix] rekernel.c: case SIGNAL -> case RK_SIGNAL (%d)" % n)
-
         s = open(sc).read()
         s, n = re.subn(r'rekernel_report\(SIGNAL\b', 'rekernel_report(RK_SIGNAL', s)
         if n < 1 and "rekernel_report(RK_SIGNAL" not in s:
             die("signal.c 中未找到 rekernel_report(SIGNAL, ...)")
         open(sc, "w").write(s)
         print("[4.14-fix] signal.c: rekernel_report(SIGNAL -> RK_SIGNAL (%d)" % n)
-
         blk = re.search(r'enum report_type\s*\{(.*?)\};', open(rh).read(), re.S).group(1)
         if re.search(r'\bSIGNAL\b', blk):
             die("rekernel.h report_type 仍残留 SIGNAL")
         assert "case RK_SIGNAL" in open(rc).read()
         assert "rekernel_report(RK_SIGNAL" in open(sc).read()
         print("[4.14-fix] SIGNAL 撞名修复校验通过")
-
         # ---- C) rekernel.h 缺 #include <linux/sched/jobctl.h> ----
         #         patches.sh 第一步 cp -rp 原始 rekernel/* 覆盖了集成步骤注入的
         #         include；rekernel.c 单独 include rekernel.h 时看不到
@@ -449,7 +339,6 @@ jobs:
             print("[4.14-fix] rekernel.h 已含 jobctl.h include，跳过")
         if "sched/jobctl.h" not in open(rh).read():
             die("rekernel.h jobctl.h include 注入失败")
-
         # ---- D) 链接期 duplicate symbol: cfg ----
         #         rekernel.c 的 `struct netlink_kernel_cfg cfg` 是全局变量（无 static），
         #         与本内核 drivers/input/misc/vl53L1/stmvl53l1_ipp_nl.c 的全局 cfg
@@ -473,7 +362,6 @@ jobs:
         if "static struct netlink_kernel_cfg rekernel_cfg" not in src or re.search(r'&cfg\b', src):
             die("rekernel.c cfg 改名校验失败")
         print("[4.14-fix] cfg 撞名修复校验通过")
-
         # ---- E) 开机卡高通红蓝字（kernel panic / crashdump）----
         #   rekernel_report() 里是 lazy init：首次调用才 start_rekernel()，
         #   里面 netlink_kernel_create(GFP_KERNEL) / proc_mkdir(持 mutex) /
@@ -523,7 +411,6 @@ jobs:
         if 'for_each_net(net)' in boot:
             die("rekernel.c 仍有多 netns hook 注册")
         print("[4.14-fix] 开机 panic 修复校验通过")
-
         # ---- F) 针对实拍 panic "Aiee, killing interrupt handler!" 的两道硬保护 ----
         #   E 段已把初始化挪到 late_initcall 进程上下文；F 段再兜底：
         #   万一 softirq 仍先于初始化触发，也绝不在原子上下文睡眠/解引用空 socket。
@@ -561,7 +448,6 @@ jobs:
             die("原子上下文硬保护校验失败")
         print("[4.14-fix] 原子上下文硬保护校验通过")
         PY
-
     - name: Build Kernel & Package Zip
       run: |
         export ARCH=arm64
@@ -585,19 +471,10 @@ jobs:
         echo "CONFIG_REKERNEL=y" >> out/.config
         echo "CONFIG_REKERNEL_NETWORK=y" >> out/.config
         echo "CONFIG_NETFILTER=y" >> out/.config
-        # f2fs 开机：fragment/olddefconfig 之后强制补齐 F2FS + execprog，防止被覆盖丢弃
-        echo "CONFIG_F2FS_FS=y" >> out/.config
-        echo "CONFIG_F2FS_FS_XATTR=y" >> out/.config
-        echo "CONFIG_F2FS_FS_POSIX_ACL=y" >> out/.config
-        echo "CONFIG_F2FS_FS_SECURITY=y" >> out/.config
-        echo "CONFIG_F2FS_FS_ENCRYPTION=y" >> out/.config
-        echo "CONFIG_EXECPROG=y" >> out/.config
-        echo 'CONFIG_EXECPROG_DST="/dev/execprog"' >> out/.config
-        echo 'CONFIG_EXECPROG_WAIT_FOR="/dev/socket/property_service"' >> out/.config
         make $KERNEL_CMDLINE olddefconfig CC="ccache clang-14"
         echo ""
         echo "🔍 检查 out/.config 关键项:"
-        grep -E "^CONFIG_ZRAM=|^CONFIG_ZRAM_WRITEBACK=|^CONFIG_ZRAM_TRACK_ENTRY_ACTIME=|^CONFIG_ZSMALLOC=|^CONFIG_BLK_DEV_LOOP|^CONFIG_REKERNEL|^CONFIG_NETFILTER=|^CONFIG_F2FS_FS|^CONFIG_EXECPROG" out/.config || echo "(未匹配到)"
+        grep -E "^CONFIG_ZRAM=|^CONFIG_ZRAM_WRITEBACK=|^CONFIG_ZRAM_TRACK_ENTRY_ACTIME=|^CONFIG_ZSMALLOC=|^CONFIG_BLK_DEV_LOOP|^CONFIG_REKERNEL|^CONFIG_NETFILTER=" out/.config || echo "(未匹配到)"
         if ! grep -q "^CONFIG_ZRAM_WRITEBACK=y" out/.config; then
           echo "⚠️ CONFIG_ZRAM_WRITEBACK 未生效，强制恢复..."
           echo "CONFIG_ZRAM=y" >> out/.config
@@ -626,13 +503,6 @@ jobs:
           grep -n 'rekernel' drivers/Kconfig drivers/Makefile || true
           exit 1
         fi
-        # f2fs 开机自检：execprog 三符号 + F2FS 驱动必须全部生效，否则出包没意义
-        for sym in CONFIG_F2FS_FS CONFIG_EXECPROG; do
-          grep -q "^$sym=y$" out/.config || { echo "❌ $sym 未生效（f2fs 开机必需）"; exit 1; }
-        done
-        grep -q '^CONFIG_EXECPROG_DST="/dev/execprog"$' out/.config || { echo "❌ EXECPROG_DST 缺失"; exit 1; }
-        grep -q '^CONFIG_EXECPROG_WAIT_FOR="/dev/socket/property_service"$' out/.config || { echo "❌ EXECPROG_WAIT_FOR 缺失"; exit 1; }
-        echo "✅ f2fs 开机自检通过: F2FS_FS=y + EXECPROG 三符号齐全"
         if grep -q "^CONFIG_BLK_DEV_LOOP_MIN_COUNT=128" out/.config; then
           echo "✅ CONFIG_BLK_DEV_LOOP_MIN_COUNT=128 生效"
         else
@@ -641,14 +511,13 @@ jobs:
         fi
         echo ""
         echo "🔍 zram_drv.c writeback_limit: $(grep -c 'writeback_limit' drivers/block/zram/zram_drv.c 2>/dev/null || echo 0) 处"
-
         make $KERNEL_CMDLINE CC="ccache clang-14" -j$(nproc --all)
         cp out/arch/arm64/boot/Image AnyKernel3/
         cd AnyKernel3
-        zip -r9 "../OP7-OOS11-kernel-APatchReady20261221.zip" * -x README.md
+        zip -r9 "../OP7-OOS11-kernel-APatchReady20261216.zip" * -x README.md
         cd ..
     - name: Upload Kernel Zip
       uses: actions/upload-artifact@v4
       with:
-        name: OP7-OOS11-kernel-APatchReady20261221
+        name: OP7-OOS11-kernel-APatchReady20261216
         path: "*.zip"
